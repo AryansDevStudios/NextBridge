@@ -21,7 +21,6 @@ import {
   Clock,
   X,
   ArrowLeft,
-  Tv,
   Bookmark,
   Zap,
   Headphones,
@@ -235,7 +234,6 @@ export default function YouTubePlayerCore({
 
   // Viewport Modes
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isTheaterMode, setIsTheaterMode] = useState(false);
   const [isScreenLocked, setIsScreenLocked] = useState(false);
   const [isPipSupported, setIsPipSupported] = useState(false);
   const [isInPipMode, setIsInPipMode] = useState(false);
@@ -1579,11 +1577,6 @@ export default function YouTubePlayerCore({
           e.preventDefault();
           handleToggleFullscreen();
           break;
-        case 't':
-        case 'T':
-          e.preventDefault();
-          setIsTheaterMode((prev) => !prev);
-          break;
         case 'i':
         case 'I':
           e.preventDefault();
@@ -1775,7 +1768,7 @@ export default function YouTubePlayerCore({
   return (
     <div
       ref={playerShellRef}
-      className={`yt-player-shell ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${isNativePipActive ? 'pip-active' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
+      className={`yt-player-shell ${isFullscreen ? 'fullscreen' : ''} ${isNativePipActive ? 'pip-active' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
       onMouseMove={showControls}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUpOrCancel}
@@ -2157,16 +2150,6 @@ export default function YouTubePlayerCore({
                   <PictureInPicture2 size={18} />
                 </button>
               )}
-
-              {/* Theater Mode Toggle (Desktop only) */}
-              <button
-                className="yt-icon-btn yt-theater-btn"
-                onClick={() => setIsTheaterMode((prev) => !prev)}
-                title="Theater Mode (t)"
-                style={{ color: isTheaterMode ? 'var(--accent, #f59e0b)' : '#fff' }}
-              >
-                <Tv size={18} />
-              </button>
 
               {/* Fullscreen Toggle */}
               <button

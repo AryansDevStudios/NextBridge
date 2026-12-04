@@ -20,16 +20,6 @@
   align-items: center;
 }
 
-.yt-player-shell.theater {
-  width: 100vw !important;
-  max-width: 100vw !important;
-  margin-left: calc(-50vw + 50%);
-  margin-right: calc(-50vw + 50%);
-  height: min(78vh, 720px);
-  max-height: unset;
-  z-index: 50;
-}
-
 .yt-player-shell.fullscreen {
   position: fixed !important;
   inset: 0 !important;
@@ -1258,7 +1248,6 @@
 }
 
 @media (max-width: 767px) {
-  .yt-theater-btn,
   .yt-volume-slider-wrap {
     display: none;
   }
