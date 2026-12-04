@@ -300,8 +300,8 @@
     "json_file": "batch_264.json",
     "file_path": "batches/batch_264.json",
     "total_items": 3,
-    "video_count": 0,
-    "pdf_count": 0,
+    "video_count": 2,
+    "pdf_count": 4,
     "subject_count": 3,
     "subjects": [
       "Maths",

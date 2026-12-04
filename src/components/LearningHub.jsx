@@ -3198,7 +3198,9 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                         {item.isRootSubject ? (
                           `${item.items ? (Array.isArray(item.items) ? item.items.length : Object.keys(item.items).length) : 0} items`
                         ) : (
-                          item.itemCount !== undefined ? `${item.itemCount} items` : 'Folder'
+                          typeof item.itemCount === 'number'
+                            ? `${item.itemCount} ${item.itemCount === 1 ? 'item' : 'items'}`
+                            : item.itemCount || 'Folder'
                         )}
                       </div>
                     </div>
