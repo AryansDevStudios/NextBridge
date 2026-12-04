@@ -48,7 +48,6 @@ export default function AdminNtHubPanel() {
   const [syncMode, setSyncMode] = useState('smart'); // 'smart' | 'full' | 'health_check'
   const [selectedBatchScope, setSelectedBatchScope] = useState('all'); // 'all' | batch_id
   const [isSyncing, setIsSyncing] = useState(false);
-  const [concurrency, setConcurrency] = useState(4);
   const [searchFilter, setSearchFilter] = useState('');
 
   // ── Backend Status State ──
@@ -104,8 +103,10 @@ export default function AdminNtHubPanel() {
       const elapsed = Date.now() - start;
       setGatewayLatency(elapsed);
       setGatewayStatus('healthy');
-    } catch (_) {
+    } catch (err) {
       setGatewayStatus('degraded');
+      setGatewayLatency(null);
+      addLog('error', `Gateway health check failed: ${err.message}`);
     }
   };
 
@@ -113,25 +114,25 @@ export default function AdminNtHubPanel() {
   const fetchAutoSyncConfig = async () => {
     try {
       const res = await fetch(`${FIREBASE_RTDB_URL}/system_config/nt_auto_sync.json`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data) setAutoSyncConfig(prev => ({ ...prev, ...data }));
-      }
-    } catch (_) {}
+      if (!res.ok) throw new Error(`Firebase returned HTTP ${res.status}`);
+      const data = await res.json();
+      if (data) setAutoSyncConfig(prev => ({ ...prev, ...data }));
+    } catch (err) {
+      addLog('error', `Failed to load background sync settings: ${err.message}`);
+    }
   };
 
   // Fetch Audit History
   const fetchSyncAuditLogs = async () => {
     try {
       const res = await fetch(`${FIREBASE_RTDB_URL}/system_audit/nt_sync_history.json?orderBy="$key"&limitToLast=10`);
-      if (res.ok) {
-        const data = await res.json();
-        if (data) {
-          const list = Object.entries(data).map(([k, v]) => ({ id: k, ...v })).reverse();
-          setSyncAuditLogs(list);
-        }
-      }
-    } catch (_) {}
+      if (!res.ok) throw new Error(`Firebase returned HTTP ${res.status}`);
+      const data = await res.json();
+      const list = data ? Object.entries(data).map(([k, v]) => ({ id: k, ...v })).reverse() : [];
+      setSyncAuditLogs(list);
+    } catch (err) {
+      addLog('error', `Failed to load ingestion history: ${err.message}`);
+    }
   };
 
   useEffect(() => {
@@ -145,11 +146,12 @@ export default function AdminNtHubPanel() {
     setSavingAutoSync(true);
     try {
       const merged = { ...autoSyncConfig, ...newConfig, updatedAt: new Date().toISOString() };
-      await fetch(`${FIREBASE_RTDB_URL}/system_config/nt_auto_sync.json`, {
+      const response = await fetch(`${FIREBASE_RTDB_URL}/system_config/nt_auto_sync.json`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(merged)
       });
+      if (!response.ok) throw new Error(`Firebase returned HTTP ${response.status}`);
       setAutoSyncConfig(merged);
       addLog('success', `Automated sync settings updated: ${merged.enabled ? `Active (Every ${merged.intervalMins}m)` : 'Disabled'}`);
     } catch (e) {
@@ -165,16 +167,16 @@ export default function AdminNtHubPanel() {
       abortControllerRef.current.abort();
       addLog('warn', '🛑 Sync cancellation signal sent. Halting workers...');
     }
-    setIsSyncing(false);
   };
 
-  // Concurrency Pool Runner
+  // Batch sync runner
   async function runBatchSync(targetBatches, mode, signal) {
     let scanned = 0;
     let totalItems = 0;
     let videos = 0;
     let pdfs = 0;
     let updates = 0;
+    let failedBatches = 0;
 
     for (let i = 0; i < targetBatches.length; i++) {
       if (signal.aborted) break;
@@ -197,13 +199,16 @@ export default function AdminNtHubPanel() {
 
       try {
         if (mode === 'health_check') {
-          // Health check: test existence of batch JSON in RTDB & verify sample item
-          const rtdbRes = await fetch(`${FIREBASE_RTDB_URL}/batches/batch_${b.batch_id}.json?shallow=true`, { signal }).catch(() => null);
-          if (rtdbRes && rtdbRes.ok) {
-            addLog('success', `✅ Batch #${b.batch_id} verified in Firebase RTDB (${b.video_count || 0} videos, ${b.pdf_count || 0} PDFs).`);
+          const rtdbRes = await fetch(`${FIREBASE_RTDB_URL}/batches/batch_${b.batch_id}.json?shallow=true`, { signal });
+          if (!rtdbRes.ok) throw new Error(`Firebase returned HTTP ${rtdbRes.status}`);
+          const batchIndex = await rtdbRes.json();
+          const indexExists = batchIndex && typeof batchIndex === 'object' && Object.keys(batchIndex).length > 0;
+          if (indexExists) {
+            addLog('success', `✅ Batch #${b.batch_id} index exists in Firebase RTDB (${b.video_count || 0} catalog videos, ${b.pdf_count || 0} catalog PDFs).`);
             videos += b.video_count || 0;
             pdfs += b.pdf_count || 0;
           } else {
+            failedBatches++;
             addLog('warn', `⚠️ Batch #${b.batch_id} missing index in RTDB. Re-indexing recommended.`);
           }
         } else {
@@ -219,17 +224,29 @@ export default function AdminNtHubPanel() {
             return null;
           });
 
-          if (res && res.ok) {
-            const data = await res.json().catch(() => ({}));
-            updates++;
-            videos += b.video_count || 0;
-            pdfs += b.pdf_count || 0;
-            addLog('success', `💾 Ingested ${b.batch_name}: ${data.message || 'Updated in database'}`);
+          if (res?.ok) {
+            let data;
+            try {
+              data = await res.json();
+            } catch {
+              data = null;
+            }
+
+            if (!data || typeof data !== 'object') {
+              failedBatches++;
+              addLog('error', `Ingestion failed for ${b.batch_name}: sync service returned an invalid response.`);
+            } else if (data.success === false || data.error) {
+              failedBatches++;
+              addLog('error', `Ingestion failed for ${b.batch_name}: ${data.error || data.message || 'sync service reported failure'}.`);
+            } else {
+              updates++;
+              videos += b.video_count || 0;
+              pdfs += b.pdf_count || 0;
+              addLog('success', `💾 Ingested ${b.batch_name}: ${data.message || 'Updated in database'}`);
+            }
           } else {
-            // Standalone client fallback verification
-            addLog('info', `📡 Checked batch structure for ${b.batch_name}: Catalog integrity intact.`);
-            videos += b.video_count || 0;
-            pdfs += b.pdf_count || 0;
+            failedBatches++;
+            addLog('error', `Ingestion failed for ${b.batch_name}: ${res ? `HTTP ${res.status}` : 'sync service unavailable'}.`);
           }
         }
       } catch (err) {
@@ -237,6 +254,7 @@ export default function AdminNtHubPanel() {
           addLog('warn', 'Sync aborted by user.');
           break;
         }
+        failedBatches++;
         addLog('error', `Error processing batch #${b.batch_id}: ${err.message}`);
       }
 
@@ -245,55 +263,74 @@ export default function AdminNtHubPanel() {
       await new Promise(r => setTimeout(r, 120));
     }
 
-    return { scanned, totalItems, videos, pdfs, updates };
+    return { scanned, totalItems, videos, pdfs, updates, failedBatches };
   }
 
   // Start Sync Routine
-  const handleStartSync = async () => {
+  const handleStartSync = async (options = {}) => {
+    if (abortControllerRef.current) return;
+
+    const mode = options.mode ?? syncMode;
+    const scope = options.scope ?? selectedBatchScope;
     setIsSyncing(true);
-    abortControllerRef.current = new AbortController();
-    const signal = abortControllerRef.current.signal;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    const signal = controller.signal;
 
-    const batchesToSync = selectedBatchScope === 'all'
+    const batchesToSync = scope === 'all'
       ? NT_BATCHES
-      : NT_BATCHES.filter(b => String(b.batch_id) === String(selectedBatchScope));
+      : NT_BATCHES.filter(b => String(b.batch_id) === String(scope));
 
-    addLog('new', `⚡ Initiating NextToppers Ingestion Hub [Mode: ${syncMode.toUpperCase()}, Batches: ${batchesToSync.length}]...`);
+    addLog('new', `⚡ Initiating NextToppers Ingestion Hub [Mode: ${mode.toUpperCase()}, Batches: ${batchesToSync.length}]...`);
     const startTime = Date.now();
 
     try {
-      const stats = await runBatchSync(batchesToSync, syncMode, signal);
+      const stats = await runBatchSync(batchesToSync, mode, signal);
       const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
 
       if (!signal.aborted) {
-        addLog('success', `🎉 INGESTION CYCLE COMPLETE in ${elapsedSec}s! Processed: ${stats.scanned} batches, ${stats.videos} videos, ${stats.pdfs} PDFs.`);
+        const cycleStatus = stats.failedBatches ? 'partial' : 'success';
+        addLog(
+          stats.failedBatches ? 'warn' : 'success',
+          `🎉 INGESTION CYCLE ${stats.failedBatches ? 'PARTIAL' : 'COMPLETE'} in ${elapsedSec}s! Processed: ${stats.scanned} batches, ${stats.videos} videos, ${stats.pdfs} PDFs, ${stats.failedBatches} failures.`
+        );
         
         // Log to Firebase RTDB Audit History
         const auditRecord = {
           timestamp: new Date().toISOString(),
           durationSeconds: parseFloat(elapsedSec),
-          mode: syncMode,
-          scope: selectedBatchScope,
+          mode,
+          scope,
           batchesProcessed: stats.scanned,
           totalVideos: stats.videos,
           totalPdfs: stats.pdfs,
           dbUpdates: stats.updates,
-          status: 'success'
+          failedBatches: stats.failedBatches,
+          status: cycleStatus
         };
 
-        fetch(`${FIREBASE_RTDB_URL}/system_audit/nt_sync_history.json`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(auditRecord)
-        }).then(() => fetchSyncAuditLogs()).catch(() => {});
+        try {
+          const auditResponse = await fetch(`${FIREBASE_RTDB_URL}/system_audit/nt_sync_history.json`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(auditRecord)
+          });
+          if (!auditResponse.ok) throw new Error(`Firebase returned HTTP ${auditResponse.status}`);
+          await fetchSyncAuditLogs();
+        } catch (err) {
+          addLog('error', `Sync finished, but audit history could not be saved: ${err.message}`);
+        }
       }
     } catch (e) {
       if (e.name !== 'AbortError') {
         addLog('error', `Sync cycle failed: ${e.message}`);
       }
     } finally {
-      setIsSyncing(false);
-      setSyncProgress(prev => ({ ...prev, percent: 100, statusText: 'Idle' }));
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setIsSyncing(false);
+        setSyncProgress(prev => ({ ...prev, percent: 100, statusText: 'Idle' }));
+      }
     }
   };
 
@@ -338,11 +375,15 @@ export default function AdminNtHubPanel() {
 
           <div className="flex items-center gap-3">
             <button
-              onClick={checkGatewayHealth}
+              onClick={() => {
+                setGatewayStatus('checking');
+                setGatewayLatency(null);
+                checkGatewayHealth();
+              }}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1e1e1e] hover:bg-[#282828] text-xs font-medium text-white border border-[#333] rounded-lg transition"
             >
               <Activity size={13} className="text-sky-400" />
-              <span>Ping Edge ({gatewayLatency ? `${gatewayLatency}ms` : 'Check'})</span>
+              <span>Ping Edge ({gatewayStatus === 'checking' ? 'Checking' : gatewayStatus === 'healthy' ? `${gatewayLatency}ms` : 'Offline'})</span>
             </button>
           </div>
         </div>
@@ -391,7 +432,7 @@ export default function AdminNtHubPanel() {
             <h3 className="text-base sm:text-lg font-bold text-white">Manual Ingestion & Health Engine</h3>
           </div>
           <span className="text-xs text-[#9ca3af]">
-            Runs directly on cloud edge with automatic failover
+            Submits batch jobs to the configured NextToppers ingestion service
           </span>
         </div>
 
@@ -439,7 +480,7 @@ export default function AdminNtHubPanel() {
             <p className="text-[11px] text-[#71717a] mt-1.5">
               {syncMode === 'smart' && 'Discovers new lectures & notes without redundant writes.'}
               {syncMode === 'full' && 'Force-recrawls entire folder trees and regenerates JSON files.'}
-              {syncMode === 'health_check' && 'Pings CloudFront endpoints & validates HLS manifests and PDFs.'}
+              {syncMode === 'health_check' && 'Checks whether each batch index exists in Firebase RTDB.'}
             </p>
           </div>
 
@@ -471,7 +512,7 @@ export default function AdminNtHubPanel() {
               {!isSyncing ? (
                 <button
                   type="button"
-                  onClick={handleStartSync}
+                  onClick={() => handleStartSync()}
                   className="flex-1 flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-semibold text-xs py-2.5 px-4 rounded-lg shadow-lg shadow-emerald-900/30 transition"
                 >
                   <Play size={14} className="fill-white" />
@@ -489,7 +530,7 @@ export default function AdminNtHubPanel() {
               )}
             </div>
             <p className="text-[11px] text-[#71717a] mt-1.5 text-center">
-              Multi-worker pool: concurrency 4 across Cloudflare edge
+              Selected batches are processed one at a time by the ingestion service
             </p>
           </div>
         </div>
@@ -674,8 +715,27 @@ export default function AdminNtHubPanel() {
                       <span className="font-semibold text-white uppercase text-[11px]">
                         {log.mode || 'SMART'} SYNC
                       </span>
-                      <span className="text-[10px] px-1.5 py-0.2 bg-emerald-500/15 text-emerald-400 rounded">
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded ${
+                        log.status === 'success'
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : log.status === 'partial'
+                            ? 'bg-amber-500/15 text-amber-400'
+                            : log.status === 'failed'
+                              ? 'bg-rose-500/15 text-rose-400'
+                              : 'bg-[#27272a] text-[#a1a1aa]'
+                      }`}>
                         {log.batchesProcessed ?? NT_BATCHES.length} BATCHES
+                      </span>
+                      <span className={`text-[10px] uppercase px-1.5 py-0.2 rounded ${
+                        log.status === 'success'
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : log.status === 'partial'
+                            ? 'bg-amber-500/15 text-amber-400'
+                            : log.status === 'failed'
+                              ? 'bg-rose-500/15 text-rose-400'
+                              : 'bg-[#27272a] text-[#a1a1aa]'
+                      }`}>
+                        {log.status || 'unknown'}
                       </span>
                     </div>
                     <p className="text-[11px] text-[#71717a]">
@@ -684,11 +744,11 @@ export default function AdminNtHubPanel() {
                   </div>
 
                   <div className="text-right">
-                    <span className="text-emerald-400 font-medium">
+                    <span className={log.status === 'partial' || log.status === 'failed' ? 'text-amber-400 font-medium' : 'text-emerald-400 font-medium'}>
                       +{log.dbUpdates || 0} DB Commits
                     </span>
                     <p className="text-[11px] text-[#a1a1aa]">
-                      {log.totalVideos || 0} Videos • {log.totalPdfs || 0} PDFs
+                      {log.totalVideos || 0} Videos • {log.totalPdfs || 0} PDFs{log.failedBatches ? ` • ${log.failedBatches} failures` : ''}
                     </p>
                   </div>
                 </div>
@@ -774,7 +834,7 @@ export default function AdminNtHubPanel() {
                   onClick={() => {
                     setSelectedBatchScope(b.batch_id);
                     setSyncMode('smart');
-                    handleStartSync();
+                    handleStartSync({ mode: 'smart', scope: b.batch_id });
                   }}
                   className="flex-1 py-1.5 px-2 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-400 rounded-lg text-[11px] font-semibold transition text-center"
                 >
@@ -786,7 +846,7 @@ export default function AdminNtHubPanel() {
                   onClick={() => {
                     setSelectedBatchScope(b.batch_id);
                     setSyncMode('health_check');
-                    handleStartSync();
+                    handleStartSync({ mode: 'health_check', scope: b.batch_id });
                   }}
                   className="py-1.5 px-2.5 bg-[#27272a] hover:bg-[#333] text-white rounded-lg text-[11px] font-medium transition"
                   title="Run Health Check on Streams & PDFs"
