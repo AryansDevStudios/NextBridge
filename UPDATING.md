@@ -8,7 +8,7 @@
 
 NextBridge consists of three core components:
 1. **The Native Android App Shell (Capacitor)**: Built via Android Studio / Gradle. Contains Android permissions, Java plugins (`DownloadForegroundService`, `DownloadServicePlugin`, `ImmersiveModePlugin`), `AndroidManifest.xml`, and the `FileProvider`.
-2. **The App Web Frontend (React + Vite)**: Lives inside the Android WebView via Capacitor and also runs directly in web browsers. It houses `APP_VERSION`, UI components, Firestore sync logic, and OTA updater listeners.
+2. **The App Web Frontend (React + Vite)**: Lives inside the Android WebView via Capacitor and also runs directly in web browsers. It houses `OTA_VERSION`, UI components, Firestore sync logic, and OTA updater listeners; `APP_VERSION` remains the native APK version.
 3. **The Admin Panel (React + Vite)**: Independent web dashboard used by admins to monitor student device sessions, telemetry (`appVersion`), configure cloud-synced version rules, and trigger broadcast or per-student forced APK updates (`forcedUpdate`).
 
 ```
@@ -19,7 +19,7 @@ NextBridge consists of three core components:
 │                                                             │
 │  ┌───────────────────────────────────────────────────────┐  │
 │  │           Web Client (React / Vite WebView)           │  │
-│  │  - APP_VERSION ('2.7.4'), APP_VERSION_CODE (20704)    │  │
+│  │  - APP_VERSION (native APK) / OTA_VERSION (web bundle) │  │
 │  │  - Capgo OTA Live Updater Listener                   │  │
 │  │  - UpdateLockoutScreen (Background APK downloader)    │  │
 │  └───────────────────────────────────────────────────────┘  │
@@ -95,14 +95,13 @@ Use the formula:
 ## 5. Release Checklist: Step-by-Step
 
 ### Scenario 1: Deploying an OTA (Web Only) Update
-1. Update `package.json` and `src/utils/version.js` -> set new `APP_VERSION` and `APP_VERSION_CODE`.
-2. Build the web app:
+1. Update `package.json` to the new frontend version, and update `OTA_VERSION` and `OTA_VERSION_CODE` in `src/utils/version.js`.
+2. Bump `CACHE_VERSION` in `public/sw.js` to the same frontend version so activation removes stale PWA caches.
+3. Build the web app and OTA package:
    ```bash
-   npm run build
+   npm run build:deploy
    ```
-3. Create the OTA zip package:
-   Compress the contents of `dist/` into `deploy_dist/buildcode/update.zip`.
-4. Update `deploy_dist/buildcode/version.json`:
+4. Verify `deploy_dist/buildcode/version.json` and `deploy_dist/buildcode/update.zip`:
    ```json
    {
      "version": "2.7.5-<TIMESTAMP>",
@@ -118,6 +117,7 @@ Use the formula:
 2. Update version numbers:
    - `src/utils/version.js` -> set new `APP_VERSION` and `APP_VERSION_CODE`
    - `android/app/build.gradle` -> update `versionCode` and `versionName` under `defaultConfig`
+   - If the frontend bundle also changes, bump `OTA_VERSION`/`OTA_VERSION_CODE` and `public/sw.js` `CACHE_VERSION`.
 3. Build web assets and sync Capacitor:
    ```bash
    npm run build

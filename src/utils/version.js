@@ -5,17 +5,16 @@
  *
  * HOW VERSION NUMBERS WORK
  * ─────────────────────────
- * APP_VERSION      → Semantic version string: "MAJOR.MINOR.PATCH"
- * APP_VERSION_CODE → Integer: MAJOR*10000 + MINOR*100 + PATCH
- *                    e.g.  2.7.4  →  20704
- *                          2.8.0  →  20800
+ * APP_VERSION      → Native Android APK version
+ * APP_VERSION_CODE → Native Android APK code: MAJOR*10000 + MINOR*100 + PATCH
+ * OTA_VERSION      → Web/PWA bundle version and Android OTA bundle version
+ * OTA_VERSION_CODE → Numeric code for the OTA bundle
  *
  * WHEN TO BUMP THESE
  * ─────────────────────────────────────────────────────────────
  * ✅ OTA (web bundle only — no APK needed):
- *   • React UI changes, new screens, Firestore logic, bug fixes
- *   → Bump PATCH or MINOR
- *   → Rebuild web app, zip dist/, update version.json, deploy
+ *   • Bump OTA_VERSION/OTA_VERSION_CODE, package.json, and public/sw.js cache version
+ *   • Rebuild web app and deploy the OTA package
  *
  * ⚠️  APK REQUIRED (cannot be pushed via OTA):
  *   • New Android permissions (AndroidManifest.xml)
@@ -26,10 +25,11 @@
  *   → Build new APK → admin sets forced-update lockout with APK URL
  *
  * ⚠️  SYNC RULE — CRITICAL:
- *   This file (src/utils/version.js) and admin-panel/src/utils/version.js
- *   MUST always have the same version numbers.
+ *   APP_VERSION/APP_VERSION_CODE here and the latest-version constants in
+ *   admin-panel/src/utils/version.js describe the native APK and must match.
+ *   OTA_VERSION is independent and can advance without an APK release.
  *   They are separate Vite projects with no shared package.
- *   If you forget to update the admin panel copy:
+ *   If you forget to update the admin panel copy after an APK release:
  *     - Admin sees ALL students as "Outdated"
  *     - Default lockout messages show wrong version
  *     - "Outdated Only" broadcast targets the wrong students
@@ -41,15 +41,18 @@
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 
-// ─── BUMP BOTH OF THESE ON EVERY RELEASE ───────────────────
+// ─── Native APK version: bump only for a native APK release ─
 export const APP_VERSION = '3.4.1';
 export const APP_VERSION_CODE = 30401;
+// ─── Frontend/OTA version: bump for every web bundle release ─
+export const OTA_VERSION = '3.5.0';
+export const OTA_VERSION_CODE = 30500;
 // ───────────────────────────────────────────────────────────
 
 /**
  * Resolves the true runtime version information:
  * - On native Android: queries CapApp.getInfo() for the physical APK versionName & versionCode
- * - On web: uses the static APP_VERSION and APP_VERSION_CODE
+ * - On web: uses the static OTA_VERSION and OTA_VERSION_CODE
  * - Tracks otaVersion (the web bundle version) separately
  *
  * @returns {Promise<{
@@ -63,8 +66,8 @@ export const APP_VERSION_CODE = 30401;
  */
 export async function getRuntimeVersionInfo() {
   const isNative = Capacitor.isNativePlatform();
-  let appVersion = APP_VERSION;
-  let versionCode = APP_VERSION_CODE;
+  let appVersion = isNative ? APP_VERSION : OTA_VERSION;
+  let versionCode = isNative ? APP_VERSION_CODE : OTA_VERSION_CODE;
 
   if (isNative) {
     try {
@@ -86,8 +89,8 @@ export async function getRuntimeVersionInfo() {
   return {
     appVersion,
     versionCode,
-    otaVersion: APP_VERSION,
-    otaVersionCode: APP_VERSION_CODE,
+    otaVersion: OTA_VERSION,
+    otaVersionCode: OTA_VERSION_CODE,
     platform: isNative ? 'android' : 'web',
     isNative
   };
@@ -141,12 +144,12 @@ export function compareSemver(v1, v2) {
  * Check if a forced update lockout should be enforced.
  *
  * @param {Object|null} forcedUpdate - The forcedUpdate configuration object from student document
- * @param {string} currentVersion - The running app version (defaults to APP_VERSION)
- * @param {number} currentCode - The running version code (defaults to APP_VERSION_CODE)
+ * @param {string} currentVersion - The running version (defaults to OTA_VERSION)
+ * @param {number} currentCode - The running code (defaults to OTA_VERSION_CODE)
  * @param {boolean} isNative - Whether running on native Capacitor Android
  * @returns {boolean}
  */
-export function isUpdateRequired(forcedUpdate, currentVersion = APP_VERSION, currentCode = APP_VERSION_CODE, isNative = false) {
+export function isUpdateRequired(forcedUpdate, currentVersion = OTA_VERSION, currentCode = OTA_VERSION_CODE, isNative = false) {
   if (!forcedUpdate || !forcedUpdate.enabled) {
     return false;
   }

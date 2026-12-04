@@ -10,7 +10,7 @@ import { ShieldAlert, Loader2, Download, Lock, RefreshCw, KeyRound, Send, Extern
 import { App as CapApp } from '@capacitor/app';
 import { PrivacyScreen } from '@capacitor-community/privacy-screen';
 import UpdateLockoutScreen from './components/UpdateLockoutScreen';
-import { APP_VERSION, APP_VERSION_CODE, extractCleanVersion, compareSemver, isUpdateRequired, getRuntimeVersionInfo } from './utils/version';
+import { APP_VERSION, APP_VERSION_CODE, OTA_VERSION, OTA_VERSION_CODE, extractCleanVersion, compareSemver, isUpdateRequired, getRuntimeVersionInfo } from './utils/version';
 import { notificationService } from './services/NotificationService';
 
 const ADMIN_KEY = '_nb_admin_mode';
@@ -39,13 +39,14 @@ export default function App() {
   const [isSuspended, setIsSuspended] = useState(false);
   const [suspensionMessage, setSuspensionMessage] = useState('');
 
+  const isNativePlatform = Capacitor.isNativePlatform();
   const [runtimeVersion, setRuntimeVersion] = useState({
-    appVersion: APP_VERSION,
-    versionCode: APP_VERSION_CODE,
-    otaVersion: APP_VERSION,
-    otaVersionCode: APP_VERSION_CODE,
-    platform: Capacitor.isNativePlatform() ? 'android' : 'web',
-    isNative: Capacitor.isNativePlatform()
+    appVersion: isNativePlatform ? APP_VERSION : OTA_VERSION,
+    versionCode: isNativePlatform ? APP_VERSION_CODE : OTA_VERSION_CODE,
+    otaVersion: OTA_VERSION,
+    otaVersionCode: OTA_VERSION_CODE,
+    platform: isNativePlatform ? 'android' : 'web',
+    isNative: isNativePlatform
   });
   const runtimeVersionRef = useRef(runtimeVersion);
 

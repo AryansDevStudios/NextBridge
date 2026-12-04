@@ -56,7 +56,7 @@ import { Capacitor } from '@capacitor/core';
 import { Network } from '@capacitor/network';
 import { PrivacyScreen } from '@capacitor-community/privacy-screen';
 import { downloadManager, formatBytes, formatSpeed, formatTimeRemaining, parseDownloadSubjectAndFolder } from '../services/DownloadManager';
-import { APP_VERSION } from '../utils/version';
+import { APP_VERSION, OTA_VERSION } from '../utils/version';
 import { db } from '../firebase';
 import { collection, onSnapshot, query, orderBy } from 'firebase/firestore';
 import { notificationService } from '../services/NotificationService';
@@ -3493,7 +3493,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
               <div className="profile-detail-row">
                 <span className="profile-detail-label">App Version</span>
                 <span className="profile-detail-value">
-                  v{runtimeVersion?.appVersion || APP_VERSION}
+                  v{runtimeVersion?.appVersion || (runtimeVersion?.isNative ? APP_VERSION : OTA_VERSION)}
                   {runtimeVersion?.isNative && runtimeVersion?.otaVersion && runtimeVersion?.otaVersion !== runtimeVersion?.appVersion ? (
                     <span style={{ fontSize: '0.75rem', opacity: 0.7, marginLeft: '6px' }}>(OTA v{runtimeVersion.otaVersion})</span>
                   ) : null}

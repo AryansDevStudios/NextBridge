@@ -3,31 +3,29 @@
  * NextBridge Admin Panel — Version Constants
  * ============================================================
  *
- * ⚠️  SYNC RULE — CRITICAL:
- *   CURRENT_LATEST_VERSION and CURRENT_LATEST_CODE here MUST always
- *   match APP_VERSION and APP_VERSION_CODE in:
- *     → src/utils/version.js  (the Android/web app)
+ * APK VERSION RULE:
+ *   CURRENT_LATEST_VERSION and CURRENT_LATEST_CODE here must match the
+ *   native Android APK version in android/app/build.gradle and
+ *   APP_VERSION/APP_VERSION_CODE in src/utils/version.js.
+ *   OTA_VERSION is independent and must not advance this Android target.
  *
  *   These are TWO SEPARATE Vite projects with no shared package.
- *   You must manually keep them in sync on EVERY release.
+ *   Keep them in sync on every native APK release; OTA-only releases
+ *   leave the APK version unchanged.
  *
  * WHAT BREAKS IF THEY DIVERGE:
- *   • Version badges on the Dashboard show wrong green/amber/outdated state
- *   • "Outdated Only" lockout scope targets the wrong students
- *   • Default lockout message text shows the wrong version number
- *   • "< vX.Y.Z" legacy label shows a stale floor version
+ *   • Android version badges and update targeting use the wrong APK release
  *
  * HOW TO BUMP:
- *   1. Update CURRENT_LATEST_VERSION and CURRENT_LATEST_CODE below
- *   2. Update APP_VERSION and APP_VERSION_CODE in src/utils/version.js
- *   3. Update version.json at deploy_dist/buildcode/version.json
- *   4. If APK update: also bump versionCode/versionName in android/app/build.gradle
+ *   For OTA-only releases, leave these Android APK constants unchanged.
+ *   For an APK release, update these values, src/utils/version.js, and
+ *   android/app/build.gradle together.
  *
  * See UPDATING.md at the project root for the full release checklist.
  * ============================================================
  */
 
-// ─── BUMP BOTH OF THESE ON EVERY RELEASE ───────────────────
+// ─── BUMP BOTH OF THESE ON EVERY APK RELEASE ───────────────
 export const CURRENT_LATEST_VERSION = '3.4.1';
 export const CURRENT_LATEST_CODE = 30401;
 // ───────────────────────────────────────────────────────────
