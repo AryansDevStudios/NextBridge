@@ -41,6 +41,16 @@ export default function RightSidePanel({
   const [analysisProgress, setAnalysisProgress] = useState({ completed: 0, total: 0 });
   const [errorMsg, setErrorMsg] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const [mp4SaveResult, setMp4SaveResult] = useState(null);
+  const [mp4SaveError, setMp4SaveError] = useState('');
+
+  const allowDeviceExport = user?.allowedSections?.pdfExportShare ?? user?.pdfExportShare ?? true;
+  const activeMp4Export = (mgrState.exports || []).find((e) => String(e.id) === String(item?.id)) || null;
+
+  useEffect(() => {
+    setMp4SaveResult(null);
+    setMp4SaveError('');
+  }, [item?.id]);
 
   // Subscribe to download manager
   useEffect(() => {
@@ -65,6 +75,23 @@ export default function RightSidePanel({
     };
     checkDisk();
   }, [item?.id, mgrState]);
+
+  const handleSaveMp4ToDevice = async () => {
+    if (!allowDeviceExport || !item?.id || activeMp4Export) return;
+    setMp4SaveError('');
+    setMp4SaveResult(null);
+    try {
+      const res = await downloadManager.saveVideoToDevice(item);
+      if (res?.cancelled) return;
+      const message =
+        res?.method === 'filesystem' && res?.location
+          ? `Saved MP4 to ${res.location}`
+          : `Saved ${res?.fileName || 'video.mp4'} to device!`;
+      setMp4SaveResult({ message, location: res?.location || '' });
+    } catch (err) {
+      setMp4SaveError(err?.message || 'Failed to save video as MP4');
+    }
+  };
 
   // Auto-analyze sizes when download panel opens if not yet downloaded or downloading
   const activeTask = mgrState.active.find((t) => String(t.id) === String(item?.id));
@@ -284,6 +311,90 @@ export default function RightSidePanel({
                   <Zap size={12} />
                   <span>Streaming directly from local offline disk</span>
                 </div>
+
+                {allowDeviceExport && item?.type !== 'pdf' && (
+                  <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
+                    <button
+                      onClick={handleSaveMp4ToDevice}
+                      disabled={!!activeMp4Export}
+                      style={{
+                        width: '100%',
+                        background: activeMp4Export
+                          ? 'rgba(56, 189, 248, 0.14)'
+                          : 'linear-gradient(135deg, rgba(16, 185, 129, 0.22) 0%, rgba(5, 150, 105, 0.28) 100%)',
+                        border: activeMp4Export
+                          ? '1px solid rgba(56, 189, 248, 0.35)'
+                          : '1px solid rgba(16, 185, 129, 0.45)',
+                        color: activeMp4Export ? '#38bdf8' : '#34d399',
+                        padding: '9px 14px',
+                        borderRadius: 8,
+                        fontSize: '0.82rem',
+                        fontWeight: 700,
+                        cursor: activeMp4Export ? 'default' : 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 7
+                      }}
+                    >
+                      {activeMp4Export ? (
+                        <>
+                          <Loader2 size={14} className="spin-icon" />
+                          <span>Saving MP4... {activeMp4Export.percent}%</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download size={14} />
+                          <span>Save Video as MP4</span>
+                        </>
+                      )}
+                    </button>
+
+                    {activeMp4Export && (
+                      <div style={{ width: '100%' }}>
+                        <div style={{ width: '100%', height: 4, background: 'rgba(255, 255, 255, 0.1)', borderRadius: 2, overflow: 'hidden' }}>
+                          <div style={{
+                            width: `${activeMp4Export.percent}%`,
+                            height: '100%',
+                            background: '#38bdf8',
+                            transition: 'width 0.15s ease'
+                          }} />
+                        </div>
+                        <span style={{ fontSize: '0.7rem', color: '#9ca3af', marginTop: 3, display: 'inline-block' }}>
+                          Packaging segments losslessly ({activeMp4Export.completed}/{activeMp4Export.total})
+                        </span>
+                      </div>
+                    )}
+
+                    {mp4SaveResult && (
+                      <div style={{
+                        fontSize: '0.74rem',
+                        color: '#4ade80',
+                        background: 'rgba(74, 222, 128, 0.1)',
+                        border: '1px solid rgba(74, 222, 128, 0.25)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        wordBreak: 'break-word'
+                      }}>
+                        {mp4SaveResult.message}
+                      </div>
+                    )}
+
+                    {mp4SaveError && (
+                      <div style={{
+                        fontSize: '0.74rem',
+                        color: '#f87171',
+                        background: 'rgba(239, 68, 68, 0.1)',
+                        border: '1px solid rgba(239, 68, 68, 0.25)',
+                        borderRadius: 6,
+                        padding: '6px 8px',
+                        wordBreak: 'break-word'
+                      }}>
+                        {mp4SaveError}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 <div style={{ width: '100%', height: 1, background: 'rgba(255, 255, 255, 0.08)', margin: '6px 0' }} />
 
@@ -568,6 +679,11 @@ export default function RightSidePanel({
                   <Download size={18} />
                   <span>Start Download ({selectedVariant?.height || variants[0]?.height || 720}p)</span>
                 </button>
+                {allowDeviceExport && (
+                  <p style={{ margin: '2px 0 0 0', fontSize: '0.72rem', color: '#9ca3af', textAlign: 'center', lineHeight: 1.4 }}>
+                    Once downloaded, you can save this lecture as an MP4 file directly to your device.
+                  </p>
+                )}
               </div>
             )}
           </div>

@@ -144,11 +144,6 @@ const VideoPlayer = ({ item, onClose, user }) => {
   const [isResolvingVideo, setIsResolvingVideo] = useState(isVideoNeedingResolution || isNtVideoNeedingResolution);
   const [videoResolveError, setVideoResolveError] = useState('');
   const [resolvedYouTubeUrl, setResolvedYouTubeUrl] = useState('');
-  const [livePlaybackActive, setLivePlaybackActive] = useState(null);
-
-  useEffect(() => {
-    setLivePlaybackActive(null);
-  }, [item?.id]);
 
   const handleResolveStreamFallback = useCallback(async () => {
     if (!isNtVideoCandidate) return null;
@@ -1312,7 +1307,6 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
                 isAudioOnly={isAudioOnlyMode}
                 onToggleAudioOnly={() => setIsAudioOnlyMode(!isAudioOnlyMode)}
                 onResolveStreamFallback={isNtVideoCandidate ? handleResolveStreamFallback : undefined}
-                onLiveStateChange={setLivePlaybackActive}
               />
             )}
 
@@ -1321,48 +1315,36 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
                 {item.title}
               </h1>
 
-              {(() => {
-                const isLiveNow = livePlaybackActive !== null
-                  ? livePlaybackActive
-                  : Boolean(resolvedVideoItem?.isLive || (resolvedVideoItem?.liveStatus != null && resolvedVideoItem?.liveStatus !== '' && Number(resolvedVideoItem?.liveStatus) === 1));
-                return (
-                  <div className="yt-meta" style={{ marginBottom: 14 }}>
-                    {isLiveNow && (
-                      <>
-                        <span className="yt-meta-live-pill">
-                          <span className="yt-live-dot" />
-                          LIVE NOW
-                        </span>
-                        <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 8px', borderRadius: 999, background: 'rgba(255,255,255,0.08)', color: '#d4d4d8', border: '1px solid rgba(255,255,255,0.14)' }}>
-                          DVR Enabled
-                        </span>
-                      </>
-                    )}
-                    {(item.subject_name || item.subjectName) && (
-                      <span className="yt-meta-item" style={{ fontWeight: 600, color: 'var(--accent, #f59e0b)' }}>
-                        {item.subject_name || item.subjectName}
-                      </span>
-                    )}
-                    {item.created_at && (
-                      <span className="yt-meta-item">
-                        <Calendar size={15} />
-                        {formatDate(item.created_at)}
-                      </span>
-                    )}
-                    {(resolvedVideoItem?.duration > 0 || item.duration > 0) && !isLiveNow && (
-                      <span className="yt-meta-item">
-                        <Clock size={15} />
-                        {formatDuration(resolvedVideoItem?.duration || item.duration)}
-                      </span>
-                    )}
-                  </div>
-                );
-              })()}
+              <div className="yt-meta" style={{ marginBottom: 14 }}>
+                {(resolvedVideoItem?.isLive || (resolvedVideoItem?.liveStatus != null && resolvedVideoItem?.liveStatus !== '' && Number(resolvedVideoItem?.liveStatus) === 1)) && (
+                  <span className="yt-meta-live-pill">
+                    <span className="yt-live-dot" />
+                    LIVE
+                  </span>
+                )}
+                {(item.subject_name || item.subjectName) && (
+                  <span className="yt-meta-item" style={{ fontWeight: 600, color: 'var(--accent, #f59e0b)' }}>
+                    {item.subject_name || item.subjectName}
+                  </span>
+                )}
+                {item.created_at && (
+                  <span className="yt-meta-item">
+                    <Calendar size={15} />
+                    {formatDate(item.created_at)}
+                  </span>
+                )}
+                {(resolvedVideoItem?.duration > 0 || item.duration > 0) && !resolvedVideoItem?.isLive && (
+                  <span className="yt-meta-item">
+                    <Clock size={15} />
+                    {formatDuration(resolvedVideoItem?.duration || item.duration)}
+                  </span>
+                )}
+              </div>
 
               {/* YouTube Action Pill Carousel */}
               <div className="yt-action-carousel">
-                {/* Download Button -> Toggles Right Side Panel (Hidden for PW or active live streams) */}
-                {!isPwVideo && !(livePlaybackActive ?? Boolean(resolvedVideoItem?.isLive)) && (
+                {/* Download Button -> Toggles Right Side Panel (Hidden for PW lectures) */}
+                {!isPwVideo && (
                   <button
                     className={`yt-action-pill ${activePanel === 'download' ? 'active' : ''}`}
                     onClick={() => setActivePanel(activePanel === 'download' ? null : 'download')}

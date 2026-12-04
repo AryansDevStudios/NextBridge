@@ -1287,6 +1287,65 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
     localStorage.setItem('downloaded_lectures', JSON.stringify(updated));
   };
 
+  const handleSaveDownloadedMp4 = async (item, e) => {
+    if (e) e.stopPropagation();
+    if (!allowedSections.pdfExportShare || !item?.id) return;
+    const isExporting = (mgrState.exports || []).some(ex => String(ex.id) === String(item.id));
+    if (isExporting) return;
+
+    try {
+      const res = await downloadManager.saveVideoToDevice(item);
+      if (res?.cancelled) return;
+      const msg = res?.method === 'filesystem' && res?.location
+        ? `Saved MP4 to ${res.location}`
+        : `Saved ${res?.fileName || 'video.mp4'} to device downloads!`;
+      setOfflineToast(msg);
+      setTimeout(() => setOfflineToast(''), 5000);
+    } catch (err) {
+      setOfflineToast('Failed to export MP4: ' + (err?.message || 'Unknown error'));
+      setTimeout(() => setOfflineToast(''), 5000);
+    }
+  };
+
+  const renderSaveMp4Button = (item) => {
+    if (item?.type === 'pdf' || !allowedSections.pdfExportShare || !isDownloadItemAllowed(item)) {
+      return null;
+    }
+    const exportState = (mgrState.exports || []).find(ex => String(ex.id) === String(item.id));
+    return (
+      <button
+        onClick={(e) => handleSaveDownloadedMp4(item, e)}
+        disabled={!!exportState}
+        style={{
+          background: exportState ? 'rgba(56, 189, 248, 0.14)' : 'rgba(16, 185, 129, 0.14)',
+          border: exportState ? '1px solid rgba(56, 189, 248, 0.35)' : '1px solid rgba(16, 185, 129, 0.35)',
+          color: exportState ? '#38bdf8' : '#34d399',
+          padding: '6px 10px',
+          borderRadius: '6px',
+          cursor: exportState ? 'default' : 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          fontSize: '0.75rem',
+          fontWeight: 600
+        }}
+        title="Save downloaded lecture as MP4 file on device (no re-encoding)"
+      >
+        {exportState ? (
+          <>
+            <Loader2 size={14} className="spin-icon" />
+            <span>{exportState.percent}%</span>
+          </>
+        ) : (
+          <>
+            <Download size={14} />
+            <span>Save MP4</span>
+          </>
+        )}
+      </button>
+    );
+  };
+
   // Flatten all items across all subjects into one big array for search
   const allItems = useMemo(() => {
     let items = [];
@@ -2223,6 +2282,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                       </div>
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                      {renderSaveMp4Button(item)}
                       <button 
                         onClick={(e) => {
                           e.stopPropagation();
@@ -2430,6 +2490,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                           </div>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+                          {renderSaveMp4Button(item)}
                           <button 
                             onClick={(e) => {
                               e.stopPropagation();

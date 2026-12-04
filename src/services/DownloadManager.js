@@ -2,6 +2,13 @@ import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { pwApiService, toProxiedPdfUrl, getNetlifyFallbackPdfUrl } from './PwApiService';
 import { ntApiService } from './NtApiService';
+import {
+  base64ToUint8Array,
+  createTsToMp4Remuxer,
+  getDescriptiveVideoFileName,
+  parseLocalHlsPlaylist,
+  uint8ArrayToBase64
+} from '../utils/tsToMp4Remuxer';
 
 const DownloadService = registerPlugin('DownloadService');
 
@@ -241,6 +248,7 @@ class NativeTaskProxy {
 class DownloadManagerService {
   constructor() {
     this.activeDownloads = new Map(); // id -> DownloadTask or NativeTaskProxy
+    this.activeVideoExports = new Map(); // id -> { id, fileName, percent, completed, total }
     this.queuedDownloads = []; // items waiting for slot
     this.listeners = new Set();
     this.maxConcurrentVideos = 3;
@@ -398,7 +406,8 @@ class DownloadManagerService {
     return {
       active: Array.from(this.activeDownloads.values()).map(t => t.toPublicState()),
       queued: this.queuedDownloads.map(q => ({ ...q })),
-      activeCount: this.activeDownloads.size
+      activeCount: this.activeDownloads.size,
+      exports: Array.from(this.activeVideoExports.values()).map(e => ({ ...e }))
     };
   }
 
@@ -1024,6 +1033,303 @@ class DownloadManagerService {
         document.body.removeChild(a);
         return { success: true };
       }
+    }
+  }
+
+  getVideoExportState(itemId) {
+    return this.activeVideoExports.get(String(itemId)) || null;
+  }
+
+  async _readLocalHlsPlaylist(strId) {
+    const candidates = ['index.m3u8', 'sw_index.m3u8'];
+    for (const name of candidates) {
+      try {
+        const res = await Filesystem.readFile({
+          path: `downloads/${strId}/${name}`,
+          directory: Directory.Data,
+          encoding: 'utf8'
+        });
+        if (res && typeof res.data === 'string' && res.data.trim()) {
+          return res.data;
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  async _readLocalSegmentBytes(strId, fileName, nativeBaseUrl) {
+    if (Capacitor.isNativePlatform() && nativeBaseUrl) {
+      try {
+        const res = await fetch(`${nativeBaseUrl}/${fileName}`);
+        if (res.ok) {
+          return new Uint8Array(await res.arrayBuffer());
+        }
+      } catch (e) {}
+    } else if (!Capacitor.isNativePlatform()) {
+      try {
+        const res = await fetch(`/sw-hls/${strId}/${fileName}`);
+        if (res.ok) {
+          return new Uint8Array(await res.arrayBuffer());
+        }
+      } catch (e) {}
+    }
+
+    const fileRes = await Filesystem.readFile({
+      path: `downloads/${strId}/${fileName}`,
+      directory: Directory.Data
+    });
+    if (!fileRes || !fileRes.data) {
+      throw new Error(`Missing downloaded segment: ${fileName}`);
+    }
+    if (typeof Blob !== 'undefined' && fileRes.data instanceof Blob) {
+      return new Uint8Array(await fileRes.data.arrayBuffer());
+    }
+    return base64ToUint8Array(fileRes.data);
+  }
+
+  _createNativeChunkedMp4Sink(fileName) {
+    const STAGE_LIMIT = 512 * 1024;
+    let stagedChunks = [];
+    let stagedBytes = 0;
+    let initialized = false;
+    let targetDir = Directory.Documents;
+    let targetPath = `NextBridge/${fileName}`;
+    let friendlyLocation = `Documents/NextBridge/${fileName}`;
+
+    const flushStage = async () => {
+      if (stagedBytes === 0) return;
+      const merged = new Uint8Array(stagedBytes);
+      let offset = 0;
+      for (const c of stagedChunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      stagedChunks = [];
+      stagedBytes = 0;
+
+      const b64 = uint8ArrayToBase64(merged);
+      if (!initialized) {
+        try {
+          await Filesystem.writeFile({
+            path: targetPath,
+            directory: targetDir,
+            data: b64,
+            recursive: true
+          });
+        } catch (docsErr) {
+          // Android 11+ Scoped Storage without MANAGE_EXTERNAL_STORAGE rejects direct java.io.File writes to Documents.
+          // Fall back to app external storage (Android/data/<pkg>/files/Exports) which works cleanly on APK 3.4.1.
+          targetDir = Directory.External;
+          targetPath = `Exports/${fileName}`;
+          friendlyLocation = `Android/data/com.nextbridgedev.admin/files/Exports/${fileName}`;
+          await Filesystem.writeFile({
+            path: targetPath,
+            directory: targetDir,
+            data: b64,
+            recursive: true
+          });
+        }
+        initialized = true;
+      } else {
+        await Filesystem.appendFile({
+          path: targetPath,
+          directory: targetDir,
+          data: b64
+        });
+      }
+    };
+
+    return {
+      async writeChunk(chunk) {
+        if (!chunk || chunk.byteLength === 0) return;
+        stagedChunks.push(chunk);
+        stagedBytes += chunk.byteLength;
+        if (stagedBytes >= STAGE_LIMIT) {
+          await flushStage();
+        }
+      },
+      async finalize() {
+        await flushStage();
+        let uri = '';
+        try {
+          const uriRes = await Filesystem.getUri({ path: targetPath, directory: targetDir });
+          uri = uriRes?.uri || '';
+        } catch (e) {}
+        return { method: 'filesystem', location: friendlyLocation, uri };
+      },
+      async abort() {
+        stagedChunks = [];
+        stagedBytes = 0;
+        if (initialized) {
+          try {
+            await Filesystem.deleteFile({ path: targetPath, directory: targetDir });
+          } catch (e) {}
+        }
+      }
+    };
+  }
+
+  async _createWebMp4Sink(fileName, fileHandle) {
+    if (fileHandle) {
+      const writable = await fileHandle.createWritable();
+      return {
+        async writeChunk(chunk) {
+          if (chunk && chunk.byteLength > 0) {
+            await writable.write(chunk);
+          }
+        },
+        async finalize() {
+          await writable.close();
+          return { method: 'file-picker', location: fileName };
+        },
+        async abort() {
+          try {
+            await writable.abort();
+          } catch (e) {}
+        }
+      };
+    }
+
+    const parts = [];
+    return {
+      async writeChunk(chunk) {
+        if (chunk && chunk.byteLength > 0) {
+          parts.push(chunk);
+        }
+      },
+      async finalize() {
+        const blob = new Blob(parts, { type: 'video/mp4' });
+        parts.length = 0;
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        return { method: 'blob-download', location: fileName };
+      },
+      async abort() {
+        parts.length = 0;
+      }
+    };
+  }
+
+  async saveVideoToDevice(item, options = {}) {
+    const strId = String(item?.id || '');
+    if (!strId) throw new Error('Invalid video item.');
+    if (this.activeVideoExports.has(strId)) {
+      throw new Error('MP4 export is already in progress for this video.');
+    }
+
+    const metaItem = { ...(this.getDownloadedItem(strId) || {}), ...item };
+    const fileName = getDescriptiveVideoFileName(metaItem);
+
+    // Must prompt File System Access picker immediately inside user-gesture context on Chromium desktop.
+    let fileHandle = null;
+    if (!Capacitor.isNativePlatform() && typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+      try {
+        fileHandle = await window.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{ description: 'MP4 Video', accept: { 'video/mp4': ['.mp4'] } }]
+        });
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return { success: false, cancelled: true };
+        }
+        fileHandle = null;
+      }
+    }
+
+    const emitProgress = (completed, total) => {
+      const percent = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+      const state = { id: strId, fileName, percent, completed, total };
+      this.activeVideoExports.set(strId, state);
+      if (typeof options.onProgress === 'function') {
+        options.onProgress(state);
+      }
+      if (completed === total || completed === 0 || completed % 3 === 0 || percent === 100) {
+        this.notify();
+      }
+    };
+
+    this.acquireWakeLock();
+    emitProgress(0, 1);
+
+    const sink = Capacitor.isNativePlatform()
+      ? this._createNativeChunkedMp4Sink(fileName)
+      : await this._createWebMp4Sink(fileName, fileHandle);
+
+    try {
+      const playlistText = await this._readLocalHlsPlaylist(strId);
+      if (!playlistText) {
+        // Fallback if offline download was stored directly as video.mp4
+        try {
+          const directMp4 = await Filesystem.readFile({
+            path: `downloads/${strId}/video.mp4`,
+            directory: Directory.Data
+          });
+          if (directMp4?.data) {
+            await sink.writeChunk(base64ToUint8Array(directMp4.data));
+            emitProgress(1, 1);
+            const destInfo = await sink.finalize();
+            return { success: true, fileName, ...destInfo };
+          }
+        } catch (e) {}
+        throw new Error('Offline video files could not be found on this device.');
+      }
+
+      const { segments, totalDurationSec } = parseLocalHlsPlaylist(playlistText);
+      const effectiveDuration = totalDurationSec || Number(metaItem.duration) || 0;
+
+      let nativeBaseUrl = '';
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const uriInfo = await Filesystem.getUri({
+            path: `downloads/${strId}`,
+            directory: Directory.Data
+          });
+          if (uriInfo?.uri) {
+            nativeBaseUrl = Capacitor.convertFileSrc(uriInfo.uri);
+          }
+        } catch (e) {}
+      }
+
+      const remuxer = createTsToMp4Remuxer({
+        durationSec: effectiveDuration,
+        onChunk: (chunk) => sink.writeChunk(chunk)
+      });
+
+      let elapsedSec = 0;
+      const totalSegments = segments.length;
+      emitProgress(0, totalSegments);
+
+      for (let i = 0; i < totalSegments; i++) {
+        const seg = segments[i];
+        const segBytes = await this._readLocalSegmentBytes(strId, seg.fileName, nativeBaseUrl);
+        await remuxer.pushSegment(segBytes, {
+          discontinuityBefore: seg.discontinuityBefore,
+          elapsedSec
+        });
+        elapsedSec += seg.durationSec || 0;
+        emitProgress(i + 1, totalSegments);
+      }
+
+      const result = await remuxer.finish();
+      if (!result.wroteInit || result.totalBytesOut === 0) {
+        throw new Error('Remuxer produced an empty MP4 stream.');
+      }
+
+      const destInfo = await sink.finalize();
+      return { success: true, fileName, ...destInfo };
+    } catch (err) {
+      await sink.abort();
+      throw err;
+    } finally {
+      this.activeVideoExports.delete(strId);
+      this.releaseWakeLock();
+      this.notify();
     }
   }
 

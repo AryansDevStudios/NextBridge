@@ -10,7 +10,6 @@ import {
   Play,
   Pause,
   RotateCcw,
-  RotateCw,
   Volume2,
   VolumeX,
   Maximize,
@@ -29,8 +28,7 @@ import {
   SkipBack,
   SkipForward,
   Download,
-  RefreshCw,
-  Radio
+  RefreshCw
 } from 'lucide-react';
 import { formatSeekTime, convertDownloadUrlToHls, isEncryptedNtDownloadUrl } from '../utils/playerHelpers';
 import { CLOUDFLARE_WORKERS, getRotatedWorkers } from '../utils/workerPool';
@@ -83,8 +81,7 @@ export default function YouTubePlayerCore({
   setActivePanel,
   isAudioOnly = false,
   onToggleAudioOnly,
-  onResolveStreamFallback,
-  onLiveStateChange
+  onResolveStreamFallback
 }) {
   const videoRef = useRef(null);
   const playerShellRef = useRef(null);
@@ -110,32 +107,17 @@ export default function YouTubePlayerCore({
   const [isLiveStream, setIsLiveStream] = useState(() => Boolean(item?.isLive || (item?.liveStatus != null && item?.liveStatus !== '' && Number(item?.liveStatus) === 1)));
   const [isAtLiveEdge, setIsAtLiveEdge] = useState(true);
   const [liveDelaySecs, setLiveDelaySecs] = useState(0);
-  const [liveWindowSecs, setLiveWindowSecs] = useState(0);
   const [liveReloadNonce, setLiveReloadNonce] = useState(0);
-  const [liveHudNotice, setLiveHudNotice] = useState('');
-  const liveHudTimerRef = useRef(null);
   const isLiveStreamRef = useRef(isLiveStream);
-  const onLiveStateChangeRef = useRef(onLiveStateChange);
-  useEffect(() => {
-    onLiveStateChangeRef.current = onLiveStateChange;
-  }, [onLiveStateChange]);
   useEffect(() => {
     isLiveStreamRef.current = isLiveStream;
-    onLiveStateChangeRef.current?.(isLiveStream);
   }, [isLiveStream]);
   useEffect(() => {
     const initialLive = Boolean(item?.isLive || (item?.liveStatus != null && item?.liveStatus !== '' && Number(item?.liveStatus) === 1));
     setIsLiveStream(initialLive);
     setIsAtLiveEdge(true);
     setLiveDelaySecs(0);
-    setLiveWindowSecs(0);
   }, [item?.id, item?.isLive, item?.liveStatus]);
-
-  const showLiveNotice = useCallback((msg) => {
-    setLiveHudNotice(msg);
-    clearTimeout(liveHudTimerRef.current);
-    liveHudTimerRef.current = setTimeout(() => setLiveHudNotice(''), 2600);
-  }, []);
 
   // Audio / Volume
   const [volume, setVolume] = useState(() => {
@@ -936,13 +918,11 @@ export default function YouTubePlayerCore({
     const syncLiveMetrics = () => {
       if (!isLiveStreamRef.current && video.duration !== Infinity) return;
       let liveEnd = 0;
-      let windowSpan = 0;
 
       if (video.seekable && video.seekable.length > 0) {
         const sStart = video.seekable.start(0);
         const sEnd = video.seekable.end(video.seekable.length - 1);
         if (isFinite(sStart) && isFinite(sEnd) && sEnd > sStart) {
-          windowSpan = Math.max(0, Math.round(sEnd - sStart));
           liveEnd = sEnd;
         }
       }
@@ -953,11 +933,8 @@ export default function YouTubePlayerCore({
         const sr = shakaRef.current.seekRange();
         if (sr && isFinite(sr.end)) {
           liveEnd = sr.end;
-          if (isFinite(sr.start)) windowSpan = Math.max(0, Math.round(sr.end - sr.start));
         }
       }
-
-      if (windowSpan > 0) setLiveWindowSecs(windowSpan);
 
       if (liveEnd > 0 && isFinite(liveEnd)) {
         const delay = Math.max(0, Math.round(liveEnd - video.currentTime));
@@ -968,7 +945,6 @@ export default function YouTubePlayerCore({
         // Prevent buffer stalls by smoothly resetting speed to 1.0x upon catching up to the live edge
         if (delay <= 4 && playbackSpeedRef.current > 1.01 && !isLongPressing.current && !video.paused) {
           applySpeed(1);
-          showLiveNotice('Caught up to Live • 1x');
         }
       }
     };
@@ -1128,7 +1104,7 @@ export default function YouTubePlayerCore({
         ImmersiveMode.setVideoPlaying({ playing: false }).catch(() => {});
       }
     };
-  }, [isReady, offlineUrl, url, item?.hlsUrl, item?.hls_url, storageKey, savePosition, flushWatchTime, item?.duration, applySpeed, liveReloadNonce, onResolveStreamFallback, showLiveNotice]);
+  }, [isReady, offlineUrl, url, item?.hlsUrl, item?.hls_url, storageKey, savePosition, flushWatchTime, item?.duration, applySpeed, liveReloadNonce, onResolveStreamFallback]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 5. Scrim Auto-Hide Timer
@@ -1217,9 +1193,8 @@ export default function YouTubePlayerCore({
 
   const handleReconnectLive = useCallback(() => {
     setIsBuffering(true);
-    showLiveNotice('Reconnecting live stream...');
     setLiveReloadNonce((n) => n + 1);
-  }, [showLiveNotice]);
+  }, []);
 
   const seekByDelta = useCallback((deltaSecs) => {
     const video = videoRef.current;
@@ -1496,14 +1471,10 @@ export default function YouTubePlayerCore({
 
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     let targetTime = 0;
-    let liveOffset = 0;
-    let isNearLiveEdge = false;
     if (isLiveStream) {
       const bounds = getLiveSeekBounds();
       if (!bounds) return;
       targetTime = bounds.start + ratio * (bounds.end - bounds.start);
-      liveOffset = Math.max(0, Math.round(bounds.end - targetTime));
-      isNearLiveEdge = ratio >= 0.97 || liveOffset <= 10;
     } else {
       const dur = videoRef.current?.duration || duration || item.duration || 0;
       if (!isFinite(dur) || dur <= 0) return;
@@ -1515,9 +1486,7 @@ export default function YouTubePlayerCore({
     setCurrentTime(targetTime);
     setScrubPreview({
       x: Math.max(75, Math.min(shellRect.width - 75, relX)),
-      time: targetTime,
-      liveOffset,
-      isNearLiveEdge
+      time: targetTime
     });
   };
 
@@ -1611,7 +1580,7 @@ export default function YouTubePlayerCore({
   // Timestamp Toggle: Watched vs Remaining (or Live DVR offset)
   const formattedTimeDisplay = useMemo(() => {
     if (isLiveStream) {
-      return isAtLiveEdge ? 'LIVE' : `-${formatSeekTime(liveDelaySecs)}`;
+      return isAtLiveEdge ? 'LIVE' : `-${formatSeekTime(liveDelaySecs)} · Go Live`;
     }
     if (showRemainingTime) {
       const rem = Math.max(0, duration - currentTime);
@@ -1642,7 +1611,7 @@ export default function YouTubePlayerCore({
   return (
     <div
       ref={playerShellRef}
-      className={`yt-player-shell ${isLiveStream ? 'live-mode' : ''} ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
+      className={`yt-player-shell ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
       onMouseMove={showControls}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUpOrCancel}
@@ -1717,20 +1686,12 @@ export default function YouTubePlayerCore({
         </div>
       )}
 
-      {/* Live Stream HUD Notice */}
-      {!speedHud && liveHudNotice && (
-        <div className="yt-speed-hud-pill yt-live-hud-pill">
-          <Radio size={13} />
-          <span>{liveHudNotice}</span>
-        </div>
-      )}
-
       {/* Double Tap Seek Ripple */}
       {skipRipple && (
         <div key={skipRipple.key} className={`yt-seek-ripple ${skipRipple.side}`}>
           <div className="yt-seek-ripple-content">
             <div className="yt-seek-ripple-arrows">
-              {skipRipple.side === 'left' ? <RotateCcw size={28} /> : <RotateCw size={28} />}
+              {skipRipple.side === 'left' ? <RotateCcw size={28} /> : <RotateCcw size={28} style={{ transform: 'scaleX(-1)' }} />}
             </div>
             <span className="yt-seek-ripple-label">{skipRipple.seconds} seconds</span>
           </div>
@@ -1766,9 +1727,6 @@ export default function YouTubePlayerCore({
           <div><strong>Buffer:</strong> {statsData.bufferLength}</div>
           <div><strong>Dropped Frames:</strong> {statsData.droppedFrames} / {statsData.totalFrames}</div>
           <div><strong>Speed:</strong> {playbackSpeed}x</div>
-          {isLiveStream && (
-            <div><strong>DVR Window:</strong> {liveWindowSecs > 0 ? formatSeekTime(liveWindowSecs) : 'Live'} ({isAtLiveEdge ? 'Live Edge' : `-${formatSeekTime(liveDelaySecs)}`})</div>
-          )}
         </div>
       )}
 
@@ -1789,10 +1747,10 @@ export default function YouTubePlayerCore({
                   e.stopPropagation();
                   handleGoLive();
                 }}
-                title={isAtLiveEdge ? 'Live broadcast' : 'Click to jump back to live'}
+                title={isAtLiveEdge ? 'Live broadcast' : 'Click to jump to live edge'}
               >
                 <span className="yt-live-dot" />
-                <span>{isAtLiveEdge ? 'LIVE' : `DVR · -${formatSeekTime(liveDelaySecs)}`}</span>
+                <span>{isAtLiveEdge ? 'LIVE' : 'BEHIND LIVE'}</span>
               </button>
             )}
             {isOfflineStream && (
@@ -1824,31 +1782,14 @@ export default function YouTubePlayerCore({
 
         {/* Center Stage Playback Cluster */}
         <div className="yt-center-cluster yt-scrim-interactive">
-          {hasPrev || hasNext ? (
-            <button
-              className="yt-center-skip-btn"
-              disabled={!hasPrev}
-              onClick={(e) => { e.stopPropagation(); onPrev?.(); }}
-              title="Previous Lecture"
-            >
-              <SkipBack size={20} />
-            </button>
-          ) : (
-            <button
-              className="yt-center-skip-btn yt-center-seek-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                seekByDelta(-10);
-                setSkipRipple({ side: 'left', seconds: 10, key: Date.now() });
-                setTimeout(() => setSkipRipple(null), 650);
-                showControls();
-              }}
-              title="Rewind 10s"
-            >
-              <RotateCcw size={19} />
-              <span className="yt-center-seek-num">10</span>
-            </button>
-          )}
+          <button
+            className="yt-center-skip-btn"
+            disabled={!hasPrev}
+            onClick={(e) => { e.stopPropagation(); onPrev?.(); }}
+            title="Previous Lecture"
+          >
+            <SkipBack size={20} />
+          </button>
 
           <button
             className="yt-big-play-btn"
@@ -1866,32 +1807,14 @@ export default function YouTubePlayerCore({
             {isPlaying ? <Pause size={34} /> : <Play size={34} style={{ marginLeft: 3 }} />}
           </button>
 
-          {hasPrev || hasNext ? (
-            <button
-              className="yt-center-skip-btn"
-              disabled={!hasNext}
-              onClick={(e) => { e.stopPropagation(); onNext?.(); }}
-              title="Next Lecture"
-            >
-              <SkipForward size={20} />
-            </button>
-          ) : (
-            <button
-              className="yt-center-skip-btn yt-center-seek-btn"
-              disabled={isLiveStream && isAtLiveEdge}
-              onClick={(e) => {
-                e.stopPropagation();
-                seekByDelta(10);
-                setSkipRipple({ side: 'right', seconds: 10, key: Date.now() });
-                setTimeout(() => setSkipRipple(null), 650);
-                showControls();
-              }}
-              title={isLiveStream && isAtLiveEdge ? 'Already at Live Edge' : 'Forward 10s'}
-            >
-              <RotateCw size={19} />
-              <span className="yt-center-seek-num">10</span>
-            </button>
-          )}
+          <button
+            className="yt-center-skip-btn"
+            disabled={!hasNext}
+            onClick={(e) => { e.stopPropagation(); onNext?.(); }}
+            title="Next Lecture"
+          >
+            <SkipForward size={20} />
+          </button>
         </div>
 
         {/* Bottom Timeline & Controls */}
@@ -1931,13 +1854,7 @@ export default function YouTubePlayerCore({
           >
             {scrubPreview && (
               <div className="yt-scrubber-preview" style={{ left: `${scrubPreview.x}px` }}>
-                {isLiveStream ? (
-                  <span className={`yt-preview-time ${scrubPreview.isNearLiveEdge ? 'yt-preview-live' : ''}`}>
-                    {scrubPreview.isNearLiveEdge ? '● LIVE' : `-${formatSeekTime(scrubPreview.liveOffset)}`}
-                  </span>
-                ) : (
-                  <span className="yt-preview-time">{formatSeekTime(scrubPreview.time)}</span>
-                )}
+                <span className="yt-preview-time">{formatSeekTime(scrubPreview.time)}</span>
               </div>
             )}
 
@@ -2002,35 +1919,20 @@ export default function YouTubePlayerCore({
                 </div>
               </div>
 
-              {/* YouTube-Style Live Indicator / Go Live Button OR Timestamp Toggle */}
+              {/* Live Indicator / Go Live Button OR Timestamp Toggle */}
               {isLiveStream ? (
-                <div className="yt-live-controls-group">
-                  <button
-                    type="button"
-                    className={`yt-live-sync-btn ${isAtLiveEdge ? 'at-edge' : 'behind'}`}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleGoLive();
-                    }}
-                    title={isAtLiveEdge ? 'Synced to Live Edge' : 'Click to jump back to Live'}
-                  >
-                    <span className="yt-live-dot" />
-                    <span>LIVE</span>
-                  </button>
-                  {!isAtLiveEdge && (
-                    <button
-                      type="button"
-                      className="yt-live-offset-pill"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleGoLive();
-                      }}
-                      title="Behind live edge • Click to catch up"
-                    >
-                      {formattedTimeDisplay}
-                    </button>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  className={`yt-live-sync-btn ${isAtLiveEdge ? 'at-edge' : 'behind'}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleGoLive();
+                  }}
+                  title={isAtLiveEdge ? 'Synced to Live Edge' : 'Jump back to Live Edge'}
+                >
+                  <span className="yt-live-dot" />
+                  <span>{formattedTimeDisplay}</span>
+                </button>
               ) : (
                 <button
                   className={`yt-timestamp-btn ${showRemainingTime ? 'yt-timestamp-remaining' : ''}`}
@@ -2049,7 +1951,7 @@ export default function YouTubePlayerCore({
               {isLiveStream && (
                 <button
                   type="button"
-                  className={`yt-icon-btn ${isBuffering ? 'yt-reconnect-spinning' : ''}`}
+                  className="yt-icon-btn"
                   onClick={(e) => {
                     e.stopPropagation();
                     handleReconnectLive();
