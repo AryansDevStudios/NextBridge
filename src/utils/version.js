@@ -45,8 +45,8 @@ import { App as CapApp } from '@capacitor/app';
 export const APP_VERSION = '3.4.1';
 export const APP_VERSION_CODE = 30401;
 // ─── Frontend/OTA version: bump for every web bundle release ─
-export const OTA_VERSION = '3.5.9';
-export const OTA_VERSION_CODE = 30509;
+export const OTA_VERSION = '3.5.10';
+export const OTA_VERSION_CODE = 30510;
 // ───────────────────────────────────────────────────────────
 
 /**

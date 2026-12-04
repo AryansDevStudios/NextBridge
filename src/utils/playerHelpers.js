@@ -113,3 +113,24 @@ export function appendMediaPackageTimeWindow(
     return rawUrl;
   }
 }
+
+export const PLAYBACK_SPEED_MIN = 0.25;
+export const PLAYBACK_SPEED_NORMAL_MAX = 2;
+export const PLAYBACK_SPEED_EXTENDED_MAX = 5;
+export const PLAYBACK_SPEED_STEP = 0.25;
+export const BASE_PLAYBACK_SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+export const EXTENDED_PLAYBACK_SPEEDS = [2.25, 2.5, 3, 3.5, 4, 5];
+
+export function clampPlaybackSpeed(targetSpeed, fallback = 1) {
+  const raw = parseFloat(targetSpeed);
+  const base = Number.isFinite(raw) ? raw : fallback;
+  const rounded = Math.round(base * 100) / 100;
+  return Math.max(PLAYBACK_SPEED_MIN, Math.min(PLAYBACK_SPEED_EXTENDED_MAX, rounded));
+}
+
+export function shouldExpandSpeedSlider(speed, currentlyExpanded = false) {
+  const clamped = clampPlaybackSpeed(speed);
+  if (clamped >= PLAYBACK_SPEED_NORMAL_MAX) return true;
+  if (clamped <= PLAYBACK_SPEED_NORMAL_MAX - PLAYBACK_SPEED_STEP) return false;
+  return Boolean(currentlyExpanded);
+}

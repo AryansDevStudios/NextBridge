@@ -34,7 +34,15 @@ import {
   formatSeekTime,
   convertDownloadUrlToHls,
   isEncryptedNtDownloadUrl,
-  appendMediaPackageTimeWindow
+  appendMediaPackageTimeWindow,
+  PLAYBACK_SPEED_MIN,
+  PLAYBACK_SPEED_NORMAL_MAX,
+  PLAYBACK_SPEED_EXTENDED_MAX,
+  PLAYBACK_SPEED_STEP,
+  BASE_PLAYBACK_SPEEDS,
+  EXTENDED_PLAYBACK_SPEEDS,
+  clampPlaybackSpeed,
+  shouldExpandSpeedSlider
 } from '../utils/playerHelpers';
 import { CLOUDFLARE_WORKERS, getRotatedWorkers } from '../utils/workerPool';
 import RightSidePanel from './RightSidePanel';
@@ -140,9 +148,11 @@ export default function YouTubePlayerCore({
   const [isMuted, setIsMuted] = useState(false);
 
   // Quality & Speed
-  const savedSpeed = parseFloat(localStorage.getItem('app_playback_speed')) || 1;
+  const savedSpeed = clampPlaybackSpeed(localStorage.getItem('app_playback_speed'), 1);
   const [playbackSpeed, setPlaybackSpeed] = useState(savedSpeed);
+  const [isSpeedExpanded, setIsSpeedExpanded] = useState(() => shouldExpandSpeedSlider(savedSpeed, false));
   const playbackSpeedRef = useRef(savedSpeed);
+  const isDraggingSpeedSliderRef = useRef(false);
   useEffect(() => {
     playbackSpeedRef.current = playbackSpeed;
   }, [playbackSpeed]);
@@ -161,7 +171,7 @@ export default function YouTubePlayerCore({
 
   // Centralized playback speed applicator
   const applySpeed = useCallback((targetSpeed) => {
-    const s = parseFloat(targetSpeed) || playbackSpeedRef.current || 1;
+    const s = clampPlaybackSpeed(targetSpeed, playbackSpeedRef.current || 1);
     setPlaybackSpeed(s);
     playbackSpeedRef.current = s;
     localStorage.setItem('app_playback_speed', s.toString());
@@ -178,6 +188,39 @@ export default function YouTubePlayerCore({
       }
     }
   }, []);
+
+  const finishSpeedSliderGesture = useCallback(() => {
+    if (!isDraggingSpeedSliderRef.current) return;
+    isDraggingSpeedSliderRef.current = false;
+    setIsSpeedExpanded((prev) => shouldExpandSpeedSlider(playbackSpeedRef.current, prev));
+  }, []);
+
+  const startSpeedSliderDrag = useCallback(() => {
+    isDraggingSpeedSliderRef.current = true;
+    const finish = () => {
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      window.removeEventListener('touchend', finish);
+      window.removeEventListener('touchcancel', finish);
+      finishSpeedSliderGesture();
+    };
+    window.addEventListener('pointerup', finish, { once: true });
+    window.addEventListener('pointercancel', finish, { once: true });
+    window.addEventListener('touchend', finish, { once: true });
+    window.addEventListener('touchcancel', finish, { once: true });
+  }, [finishSpeedSliderGesture]);
+
+  const handleSpeedSelection = useCallback((targetSpeed) => {
+    const next = clampPlaybackSpeed(targetSpeed, playbackSpeedRef.current);
+    applySpeed(next);
+    setIsSpeedExpanded((prev) => shouldExpandSpeedSlider(next, prev));
+  }, [applySpeed]);
+
+  const handleSpeedStep = useCallback((delta) => {
+    const next = clampPlaybackSpeed((playbackSpeedRef.current || 1) + delta, 1);
+    applySpeed(next);
+    setIsSpeedExpanded((prev) => shouldExpandSpeedSlider(next, prev));
+  }, [applySpeed]);
 
   // Centralized quality changer
   const handleQualityChange = useCallback((lvl) => {
@@ -247,6 +290,11 @@ export default function YouTubePlayerCore({
 
   // Modals & Panels
   const [showSettings, setShowSettings] = useState(false);
+  useEffect(() => {
+    if (showSettings) {
+      setIsSpeedExpanded(shouldExpandSpeedSlider(playbackSpeedRef.current, playbackSpeedRef.current >= 2));
+    }
+  }, [showSettings]);
   const [showStatsHud, setShowStatsHud] = useState(false);
 
   // Sleep Timer
@@ -1285,15 +1333,17 @@ export default function YouTubePlayerCore({
   // ──────────────────────────────────────────────────────────────────────────
   // 6. Touch Gestures (Double-tap 10s, Long-press 2x, Swipes)
   // ──────────────────────────────────────────────────────────────────────────
+  const isInteractivePlayerTarget = (target) =>
+    Boolean(target?.closest?.('.yt-scrim-interactive, .yt-bottom-sheet-panel, .yt-panel-inner'));
+
   const handlePointerDown = (e) => {
-    if (isScreenLocked) return;
-    if (e.target.closest('.yt-scrim-interactive') || e.target.closest('.yt-bottom-sheet-panel') || e.target.closest('.yt-panel-inner')) return;
+    if (isScreenLocked || isInteractivePlayerTarget(e.target)) return;
 
     longPressTimer.current = setTimeout(() => {
       const video = videoRef.current;
       if (video && !video.paused) {
         isLongPressing.current = true;
-        video.playbackRate = 2.0;
+        video.playbackRate = Math.max(2.0, playbackSpeedRef.current);
         setSpeedHud(true);
       }
     }, 350);
@@ -1304,7 +1354,7 @@ export default function YouTubePlayerCore({
     if (isLongPressing.current) {
       isLongPressing.current = false;
       const video = videoRef.current;
-      if (video) video.playbackRate = playbackSpeed;
+      if (video) video.playbackRate = playbackSpeedRef.current;
       setSpeedHud(false);
     }
   };
@@ -1316,7 +1366,7 @@ export default function YouTubePlayerCore({
       unlockPillTimer.current = setTimeout(() => setShowUnlockPill(false), 3000);
       return;
     }
-    if (e.target.closest('.yt-scrim-interactive') || e.target.closest('.yt-bottom-sheet-panel') || e.target.closest('.yt-panel-inner')) return;
+    if (isInteractivePlayerTarget(e.target)) return;
 
     const shell = playerShellRef.current;
     if (!shell) return;
@@ -1349,6 +1399,10 @@ export default function YouTubePlayerCore({
   };
 
   const handleTouchStart = (e) => {
+    if (isScreenLocked || isInteractivePlayerTarget(e.target) || !e.touches?.[0]) {
+      touchStartRef.current = null;
+      return;
+    }
     touchStartRef.current = {
       x: e.touches[0].clientX,
       y: e.touches[0].clientY,
@@ -1357,8 +1411,12 @@ export default function YouTubePlayerCore({
   };
 
   const handleTouchEnd = (e) => {
-    const deltaY = e.changedTouches[0].clientY - touchStartRef.current.y;
-    const deltaX = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!start || isScreenLocked || isInteractivePlayerTarget(e.target) || !e.changedTouches?.[0]) return;
+
+    const deltaY = e.changedTouches[0].clientY - start.y;
+    const deltaX = e.changedTouches[0].clientX - start.x;
 
     if (Math.abs(deltaY) > 50 && Math.abs(deltaY) > Math.abs(deltaX) * 1.5) {
       if (deltaY < -50 && !isFullscreen) {
@@ -1584,12 +1642,12 @@ export default function YouTubePlayerCore({
           break;
         case '<':
           e.preventDefault();
-          applySpeed(Math.max(0.25, Math.round((playbackSpeedRef.current - 0.25) * 100) / 100));
+          handleSpeedStep(-PLAYBACK_SPEED_STEP);
           showControls();
           break;
         case '>':
           e.preventDefault();
-          applySpeed(Math.min(2.5, Math.round((playbackSpeedRef.current + 0.25) * 100) / 100));
+          handleSpeedStep(PLAYBACK_SPEED_STEP);
           showControls();
           break;
         default:
@@ -1606,7 +1664,7 @@ export default function YouTubePlayerCore({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showControls, applySpeed, seekByDelta, handleTogglePip]);
+  }, [showControls, handleSpeedStep, seekByDelta, handleTogglePip]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 9. Precision Scrubber & Live Edge Sync
@@ -1839,7 +1897,7 @@ export default function YouTubePlayerCore({
       {/* 2x Speed Pill HUD */}
       {speedHud && (
         <div className="yt-speed-hud-pill">
-          <span>⚡ Playing at 2x speed</span>
+          <span>⚡ Playing at {Math.max(2, playbackSpeed)}x speed</span>
         </div>
       )}
 
@@ -2170,10 +2228,14 @@ export default function YouTubePlayerCore({
         <div
           className="yt-bottom-sheet-backdrop yt-scrim-interactive"
           onClick={() => setShowSettings(false)}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
         >
           <div
             className="yt-bottom-sheet-panel"
             onClick={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
           >
             <div className="yt-sheet-drag-handle" />
             <div className="yt-sheet-header">
@@ -2211,23 +2273,116 @@ export default function YouTubePlayerCore({
             )}
 
             {/* Playback Speed Section */}
-            <div className="yt-sheet-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 8 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+            <div className="yt-sheet-row" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
                 <span className="yt-sheet-row-label">Playback Speed</span>
-                <span style={{ fontSize: '0.82rem', color: 'var(--accent, #f59e0b)', fontWeight: 700 }}>
-                  {playbackSpeed.toFixed(2)}x
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {Math.abs(playbackSpeed - 1) > 0.01 && (
+                    <button
+                      type="button"
+                      className="yt-chip-btn"
+                      style={{ padding: '3px 8px', fontSize: '0.72rem' }}
+                      onClick={() => handleSpeedSelection(1)}
+                    >
+                      Reset 1x
+                    </button>
+                  )}
+                  <span style={{ fontSize: '0.84rem', color: 'var(--accent, #f59e0b)', fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                    {playbackSpeed.toFixed(2)}x
+                  </span>
+                </div>
               </div>
-              <div className="yt-chips-container" style={{ width: '100%' }}>
-                {[0.5, 0.75, 1, 1.25, 1.5, 1.75, 2].map((s) => (
+
+              <div className="yt-speed-control-box">
+                <div className="yt-speed-slider-row">
                   <button
-                    key={s}
-                    className={`yt-chip-btn ${Math.abs(playbackSpeed - s) < 0.01 ? 'active' : ''}`}
-                    onClick={() => applySpeed(s)}
+                    type="button"
+                    className="yt-speed-step-btn"
+                    disabled={playbackSpeed <= PLAYBACK_SPEED_MIN}
+                    onClick={() => handleSpeedStep(-PLAYBACK_SPEED_STEP)}
+                    title="Decrease playback speed (-0.25x)"
                   >
-                    {s === 1 ? 'Normal' : `${s}x`}
+                    -
                   </button>
-                ))}
+
+                  <div className="yt-speed-slider-track-wrap">
+                    <input
+                      type="range"
+                      min={PLAYBACK_SPEED_MIN}
+                      max={isSpeedExpanded ? PLAYBACK_SPEED_EXTENDED_MAX : PLAYBACK_SPEED_NORMAL_MAX}
+                      step={0.05}
+                      value={Math.min(isSpeedExpanded ? PLAYBACK_SPEED_EXTENDED_MAX : PLAYBACK_SPEED_NORMAL_MAX, playbackSpeed)}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        startSpeedSliderDrag();
+                      }}
+                      onTouchStart={(e) => {
+                        e.stopPropagation();
+                        startSpeedSliderDrag();
+                      }}
+                      onChange={(e) => {
+                        const nextVal = clampPlaybackSpeed(e.target.value, playbackSpeedRef.current);
+                        applySpeed(nextVal);
+                        if (!isDraggingSpeedSliderRef.current) {
+                          setIsSpeedExpanded((prev) => shouldExpandSpeedSlider(nextVal, prev));
+                        }
+                      }}
+                      onPointerUp={finishSpeedSliderGesture}
+                      onPointerCancel={finishSpeedSliderGesture}
+                      onTouchEnd={finishSpeedSliderGesture}
+                      onTouchCancel={finishSpeedSliderGesture}
+                      className="yt-speed-slider"
+                      style={{ '--yt-speed-pct': `${Math.max(0, Math.min(100, ((playbackSpeed - PLAYBACK_SPEED_MIN) / ((isSpeedExpanded ? PLAYBACK_SPEED_EXTENDED_MAX : PLAYBACK_SPEED_NORMAL_MAX) - PLAYBACK_SPEED_MIN)) * 100))}%` }}
+                      aria-label="Playback Speed"
+                    />
+                    <div className="yt-speed-scale-ticks">
+                      {(isSpeedExpanded
+                        ? ['0.25x', '1x', '2x', '3x', '4x', '5x']
+                        : ['0.25x', '0.5x', '1x', '1.5x', '2x+']
+                      ).map((tick) => (
+                        <span key={tick}>{tick}</span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="yt-speed-step-btn"
+                    disabled={playbackSpeed >= PLAYBACK_SPEED_EXTENDED_MAX}
+                    onClick={() => handleSpeedStep(PLAYBACK_SPEED_STEP)}
+                    title="Increase playback speed (+0.25x)"
+                  >
+                    +
+                  </button>
+                </div>
+
+                <div className="yt-chips-container" style={{ width: '100%' }}>
+                  {BASE_PLAYBACK_SPEEDS.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      className={`yt-chip-btn ${Math.abs(playbackSpeed - s) < 0.01 ? 'active' : ''}`}
+                      onClick={() => handleSpeedSelection(s)}
+                    >
+                      {s === 1 ? 'Normal' : `${s}x`}
+                    </button>
+                  ))}
+                </div>
+
+                {isSpeedExpanded && (
+                  <div className="yt-speed-extended-row">
+                    {EXTENDED_PLAYBACK_SPEEDS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        className={`yt-chip-btn ${Math.abs(playbackSpeed - s) < 0.01 ? 'active' : ''}`}
+                        onClick={() => handleSpeedSelection(s)}
+                      >
+                        {`${s}x`}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 

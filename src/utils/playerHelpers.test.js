@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   appendMediaPackageTimeWindow,
+  clampPlaybackSpeed,
   convertDownloadUrlToHls,
   isEncryptedNtDownloadUrl,
   isLikelyBrokenNtHlsUrl,
   isMediaPackageUrlMissingStart,
+  shouldExpandSpeedSlider,
 } from './playerHelpers.js';
 
 test('convertDownloadUrlToHls derives 6-char suffix for 20-digit hashes and 7-char for 21-digit hashes', () => {
@@ -76,4 +78,21 @@ test('appendMediaPackageTimeWindow appends ?start= for active live DVR and ?star
     appendMediaPackageTimeWindow(withStart, '1796383714', '1796394600', 1, 1796384714),
     withStart,
   );
+});
+
+test('clampPlaybackSpeed enforces 0.25x to 5x bounds and shouldExpandSpeedSlider expands at 2x', () => {
+  assert.equal(clampPlaybackSpeed(0.1), 0.25);
+  assert.equal(clampPlaybackSpeed(0.25), 0.25);
+  assert.equal(clampPlaybackSpeed(1.5), 1.5);
+  assert.equal(clampPlaybackSpeed(2.25), 2.25);
+  assert.equal(clampPlaybackSpeed(5), 5);
+  assert.equal(clampPlaybackSpeed(8.5), 5);
+  assert.equal(clampPlaybackSpeed('bad', 1.25), 1.25);
+
+  assert.equal(shouldExpandSpeedSlider(0.25, false), false);
+  assert.equal(shouldExpandSpeedSlider(1.5, false), false);
+  assert.equal(shouldExpandSpeedSlider(2, false), true);
+  assert.equal(shouldExpandSpeedSlider(3.5, false), true);
+  assert.equal(shouldExpandSpeedSlider(1.9, true), true);
+  assert.equal(shouldExpandSpeedSlider(1.75, true), false);
 });
