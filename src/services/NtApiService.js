@@ -92,7 +92,7 @@ export const ntApiService = {
         courseId: String(courseId),
         contentId: String(it.id || it.entity_id),
         isDynamicNt: true,
-        isLive: Boolean(it.isLive || Number(it.liveStatus) === 1),
+        isLive: Boolean(it.isLive || (it.liveStatus != null && it.liveStatus !== '' && Number(it.liveStatus) === 1)),
       })),
       total: json.total || 0,
     };
@@ -105,18 +105,18 @@ export const ntApiService = {
    * Resolves a NextToppers video URL on demand when all-content omits hlsUrl/download_urls
    * (e.g. live lectures or video_type=4 items).
    */
-  async resolveVideoUrl(itemOrId, courseId = null) {
+  async resolveVideoUrl(itemOrId, courseId = null, forceRefresh = false) {
     const contentId = typeof itemOrId === 'object' ? (itemOrId.contentId || itemOrId.id) : itemOrId;
     const crsId = typeof itemOrId === 'object' ? (itemOrId.courseId || itemOrId.course_id || courseId) : courseId;
     if (!contentId || !crsId) return null;
 
     const cacheKey = `vid_${crsId}_${contentId}`;
-    const isLiveHint = typeof itemOrId === 'object' && (itemOrId.isLive || Number(itemOrId.liveStatus) === 1);
-    if (!isLiveHint && videoCache.has(cacheKey)) {
+    const isLiveHint = typeof itemOrId === 'object' && (itemOrId.isLive || (itemOrId.liveStatus != null && itemOrId.liveStatus !== '' && Number(itemOrId.liveStatus) === 1));
+    if (!forceRefresh && !isLiveHint && videoCache.has(cacheKey)) {
       return videoCache.get(cacheKey);
     }
 
-    const query = `/api/resolve-video?contentId=${encodeURIComponent(contentId)}&courseId=${encodeURIComponent(crsId)}`;
+    const query = `/api/resolve-video?contentId=${encodeURIComponent(contentId)}&courseId=${encodeURIComponent(crsId)}${forceRefresh ? '&refresh=1' : ''}`;
     const { json } = await fetchFromNtCluster(query, 12000);
 
     if (!json.isLive && json.liveStatus !== 0 && json.liveStatus !== 1) {

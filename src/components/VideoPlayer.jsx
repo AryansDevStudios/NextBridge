@@ -29,7 +29,12 @@ import { downloadManager } from '../services/DownloadManager';
 import { pwApiService, getPwBaseUrl, toProxiedPdfUrl, getPdfProxyCandidates, isCloudFrontSignatureExpired } from '../services/PwApiService';
 import { ntApiService } from '../services/NtApiService';
 import YouTubePlayerCore from './YouTubePlayerCore';
-import { formatSeekTime, convertDownloadUrlToHls } from '../utils/playerHelpers';
+import {
+  formatSeekTime,
+  convertDownloadUrlToHls,
+  isEncryptedNtDownloadUrl,
+  isLikelyBrokenNtHlsUrl
+} from '../utils/playerHelpers';
 import RightSidePanel from './RightSidePanel';
 import NotesTaker from './NotesTaker';
 import './YouTubePlayer.css';
@@ -84,20 +89,50 @@ const VideoPlayer = ({ item, onClose, user }) => {
     )
   );
 
-  const isNtVideoNeedingResolution = Boolean(
+  const rawNtHls = item.hlsUrl || item.hls_url || '';
+  const rawNtUrl = item.url || item.video_url || '';
+  const isYouTubeVideo = Boolean(
+    rawNtUrl && (
+      /(?:youtube\.com|youtu\.be)/i.test(rawNtUrl) ||
+      /^[a-zA-Z0-9_-]{11}$/.test(rawNtUrl.trim())
+    )
+  );
+  const isOfflineVideo = Boolean(
+    rawNtUrl.startsWith('/sw-hls/') ||
+    rawNtUrl.startsWith('downloads/') ||
+    rawNtUrl.startsWith('capacitor:') ||
+    rawNtUrl.startsWith('file:') ||
+    rawNtUrl.startsWith('blob:')
+  );
+  const hasUsableNtHls = Boolean(
+    (rawNtHls && rawNtHls.includes('.m3u8') && !isLikelyBrokenNtHlsUrl(rawNtHls)) ||
+    (rawNtUrl && rawNtUrl.includes('.m3u8') && !isLikelyBrokenNtHlsUrl(rawNtUrl))
+  );
+  const isNtVideoCandidate = Boolean(
     item.type !== 'pdf' &&
     !item.isDynamicPw &&
-    (item.isDynamicNt || item.courseId || item.needsVideoResolve) &&
-    (!item.url && !item.hlsUrl)
+    !isYouTubeVideo &&
+    !isOfflineVideo &&
+    (item.isDynamicNt || (item.courseId && (item.contentId || item.id)) || item.needsVideoResolve)
+  );
+  const isNtVideoNeedingResolution = Boolean(
+    isNtVideoCandidate && (
+      item.needsVideoResolve ||
+      (!rawNtUrl && !rawNtHls) ||
+      (isEncryptedNtDownloadUrl(rawNtUrl) && !hasUsableNtHls) ||
+      isLikelyBrokenNtHlsUrl(rawNtHls) ||
+      isLikelyBrokenNtHlsUrl(rawNtUrl)
+    )
   );
 
   const resolveInitialFullUrl = useCallback((rawItem) => {
-    if (!rawItem?.url) return '';
-    if (rawItem.url.startsWith('/manifest/') || rawItem.url.startsWith('/')) {
+    const candidate = rawItem?.hlsUrl || rawItem?.hls_url || rawItem?.url || rawItem?.video_url || '';
+    if (!candidate) return '';
+    if (candidate.startsWith('/manifest/') || candidate.startsWith('/')) {
       const baseUrl = (typeof pwApiService?.getPwBaseUrl === 'function' ? pwApiService.getPwBaseUrl() : getPwBaseUrl()) || '';
-      return `${baseUrl}${rawItem.url.startsWith('/') ? '' : '/'}${rawItem.url}`;
+      return `${baseUrl}${candidate.startsWith('/') ? '' : '/'}${candidate}`;
     }
-    return rawItem.url;
+    return candidate;
   }, []);
 
   const [resolvedVideoItem, setResolvedVideoItem] = useState(() => {
@@ -109,6 +144,38 @@ const VideoPlayer = ({ item, onClose, user }) => {
   const [isResolvingVideo, setIsResolvingVideo] = useState(isVideoNeedingResolution || isNtVideoNeedingResolution);
   const [videoResolveError, setVideoResolveError] = useState('');
   const [resolvedYouTubeUrl, setResolvedYouTubeUrl] = useState('');
+  const [livePlaybackActive, setLivePlaybackActive] = useState(null);
+
+  useEffect(() => {
+    setLivePlaybackActive(null);
+  }, [item?.id]);
+
+  const handleResolveStreamFallback = useCallback(async () => {
+    if (!isNtVideoCandidate) return null;
+    try {
+      const res = await ntApiService.resolveVideoUrl(item, null, true);
+      if (!res || !res.url) return null;
+      if (res.isYouTube || res.url.includes('youtube.com') || res.url.includes('youtu.be')) {
+        setResolvedYouTubeUrl(res.url);
+        setResolvedVideoItem((prev) => ({ ...prev, ...res }));
+        return null;
+      }
+      const nextHls = res.hlsUrl || res.url;
+      setResolvedVideoItem((prev) => ({
+        ...prev,
+        url: nextHls,
+        hlsUrl: nextHls,
+        isLive: Boolean(res.isLive || (res.liveStatus != null && res.liveStatus !== '' && Number(res.liveStatus) === 1)),
+        liveStatus: res.liveStatus ?? prev.liveStatus,
+        duration: res.duration || prev.duration || 0,
+        thumbnail: res.thumbnail || prev.thumbnail
+      }));
+      return nextHls;
+    } catch (err) {
+      console.warn('NT fallback video resolution failed:', err);
+      return null;
+    }
+  }, [isNtVideoCandidate, item]);
 
   useEffect(() => {
     let isMounted = true;
@@ -140,6 +207,12 @@ const VideoPlayer = ({ item, onClose, user }) => {
       ntApiService.resolveVideoUrl(item).then((res) => {
         if (!isMounted) return;
         if (!res || !res.url) {
+          const derived = convertDownloadUrlToHls(rawNtUrl);
+          if (derived && derived.includes('.m3u8')) {
+            setResolvedVideoItem({ ...item, url: derived, hlsUrl: derived });
+            setIsResolvingVideo(false);
+            return;
+          }
           setVideoResolveError('Video stream is not yet published for this lecture.');
           setIsResolvingVideo(false);
           return;
@@ -150,11 +223,12 @@ const VideoPlayer = ({ item, onClose, user }) => {
           setIsResolvingVideo(false);
           return;
         }
+        const nextUrl = res.hlsUrl || res.url;
         setResolvedVideoItem({
           ...item,
-          url: res.url,
-          hlsUrl: res.hlsUrl || res.url,
-          isLive: Boolean(res.isLive || Number(res.liveStatus) === 1),
+          url: nextUrl,
+          hlsUrl: nextUrl,
+          isLive: Boolean(res.isLive || (res.liveStatus != null && res.liveStatus !== '' && Number(res.liveStatus) === 1)),
           liveStatus: res.liveStatus ?? item.liveStatus,
           duration: res.duration || item.duration || 0,
           thumbnail: res.thumbnail || item.thumbnail
@@ -163,6 +237,12 @@ const VideoPlayer = ({ item, onClose, user }) => {
       }).catch(err => {
         console.error('Failed to resolve NT video stream:', err);
         if (isMounted) {
+          const derived = convertDownloadUrlToHls(rawNtUrl);
+          if (derived && derived.includes('.m3u8')) {
+            setResolvedVideoItem({ ...item, url: derived, hlsUrl: derived });
+            setIsResolvingVideo(false);
+            return;
+          }
           setVideoResolveError('Video stream is currently unavailable on Next Toppers.');
           setIsResolvingVideo(false);
         }
@@ -172,7 +252,7 @@ const VideoPlayer = ({ item, onClose, user }) => {
       setIsResolvingVideo(false);
     }
     return () => { isMounted = false; };
-  }, [item, isVideoNeedingResolution, isNtVideoNeedingResolution, resolveInitialFullUrl]);
+  }, [item, isVideoNeedingResolution, isNtVideoNeedingResolution, rawNtUrl, resolveInitialFullUrl]);
 
   const isDirectCloudFrontPdf = Boolean(
     item.type === 'pdf' &&
@@ -1231,6 +1311,8 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
                 setActivePanel={setActivePanel}
                 isAudioOnly={isAudioOnlyMode}
                 onToggleAudioOnly={() => setIsAudioOnlyMode(!isAudioOnlyMode)}
+                onResolveStreamFallback={isNtVideoCandidate ? handleResolveStreamFallback : undefined}
+                onLiveStateChange={setLivePlaybackActive}
               />
             )}
 
@@ -1239,36 +1321,48 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
                 {item.title}
               </h1>
 
-              <div className="yt-meta" style={{ marginBottom: 14 }}>
-                {(resolvedVideoItem?.isLive || Number(resolvedVideoItem?.liveStatus) === 1) && (
-                  <span className="yt-meta-live-pill">
-                    <span className="yt-live-dot" />
-                    LIVE
-                  </span>
-                )}
-                {(item.subject_name || item.subjectName) && (
-                  <span className="yt-meta-item" style={{ fontWeight: 600, color: 'var(--accent, #f59e0b)' }}>
-                    {item.subject_name || item.subjectName}
-                  </span>
-                )}
-                {item.created_at && (
-                  <span className="yt-meta-item">
-                    <Calendar size={15} />
-                    {formatDate(item.created_at)}
-                  </span>
-                )}
-                {(resolvedVideoItem?.duration > 0 || item.duration > 0) && !resolvedVideoItem?.isLive && (
-                  <span className="yt-meta-item">
-                    <Clock size={15} />
-                    {formatDuration(resolvedVideoItem?.duration || item.duration)}
-                  </span>
-                )}
-              </div>
+              {(() => {
+                const isLiveNow = livePlaybackActive !== null
+                  ? livePlaybackActive
+                  : Boolean(resolvedVideoItem?.isLive || (resolvedVideoItem?.liveStatus != null && resolvedVideoItem?.liveStatus !== '' && Number(resolvedVideoItem?.liveStatus) === 1));
+                return (
+                  <div className="yt-meta" style={{ marginBottom: 14 }}>
+                    {isLiveNow && (
+                      <>
+                        <span className="yt-meta-live-pill">
+                          <span className="yt-live-dot" />
+                          LIVE NOW
+                        </span>
+                        <span style={{ fontSize: '0.72rem', fontWeight: 700, padding: '2px 8px', borderRadius: 999, background: 'rgba(255,255,255,0.08)', color: '#d4d4d8', border: '1px solid rgba(255,255,255,0.14)' }}>
+                          DVR Enabled
+                        </span>
+                      </>
+                    )}
+                    {(item.subject_name || item.subjectName) && (
+                      <span className="yt-meta-item" style={{ fontWeight: 600, color: 'var(--accent, #f59e0b)' }}>
+                        {item.subject_name || item.subjectName}
+                      </span>
+                    )}
+                    {item.created_at && (
+                      <span className="yt-meta-item">
+                        <Calendar size={15} />
+                        {formatDate(item.created_at)}
+                      </span>
+                    )}
+                    {(resolvedVideoItem?.duration > 0 || item.duration > 0) && !isLiveNow && (
+                      <span className="yt-meta-item">
+                        <Clock size={15} />
+                        {formatDuration(resolvedVideoItem?.duration || item.duration)}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* YouTube Action Pill Carousel */}
               <div className="yt-action-carousel">
-                {/* Download Button -> Toggles Right Side Panel (Hidden for PW lectures) */}
-                {!isPwVideo && (
+                {/* Download Button -> Toggles Right Side Panel (Hidden for PW or active live streams) */}
+                {!isPwVideo && !(livePlaybackActive ?? Boolean(resolvedVideoItem?.isLive)) && (
                   <button
                     className={`yt-action-pill ${activePanel === 'download' ? 'active' : ''}`}
                     onClick={() => setActivePanel(activePanel === 'download' ? null : 'download')}
@@ -1340,8 +1434,8 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
               <RightSidePanel
                 type={activePanel}
                 onClose={() => setActivePanel(null)}
-                item={item}
-                url={item.url}
+                item={resolvedVideoItem}
+                url={resolvedVideoItem.hlsUrl || resolvedVideoItem.url || item.url}
                 user={user}
                 notes={notes}
                 currentTime={currentPlaybackTime}

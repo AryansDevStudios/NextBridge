@@ -10,6 +10,7 @@ import {
   Play,
   Pause,
   RotateCcw,
+  RotateCw,
   Volume2,
   VolumeX,
   Maximize,
@@ -31,7 +32,7 @@ import {
   RefreshCw,
   Radio
 } from 'lucide-react';
-import { formatSeekTime, convertDownloadUrlToHls } from '../utils/playerHelpers';
+import { formatSeekTime, convertDownloadUrlToHls, isEncryptedNtDownloadUrl } from '../utils/playerHelpers';
 import { CLOUDFLARE_WORKERS, getRotatedWorkers } from '../utils/workerPool';
 import RightSidePanel from './RightSidePanel';
 import './YouTubePlayer.css';
@@ -81,7 +82,9 @@ export default function YouTubePlayerCore({
   activePanel = null,
   setActivePanel,
   isAudioOnly = false,
-  onToggleAudioOnly
+  onToggleAudioOnly,
+  onResolveStreamFallback,
+  onLiveStateChange
 }) {
   const videoRef = useRef(null);
   const playerShellRef = useRef(null);
@@ -104,19 +107,35 @@ export default function YouTubePlayerCore({
   const [duration, setDuration] = useState(item?.duration || 0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
   const [showRemainingTime, setShowRemainingTime] = useState(false);
-  const [isLiveStream, setIsLiveStream] = useState(() => Boolean(item?.isLive || Number(item?.liveStatus) === 1));
+  const [isLiveStream, setIsLiveStream] = useState(() => Boolean(item?.isLive || (item?.liveStatus != null && item?.liveStatus !== '' && Number(item?.liveStatus) === 1)));
   const [isAtLiveEdge, setIsAtLiveEdge] = useState(true);
   const [liveDelaySecs, setLiveDelaySecs] = useState(0);
+  const [liveWindowSecs, setLiveWindowSecs] = useState(0);
   const [liveReloadNonce, setLiveReloadNonce] = useState(0);
+  const [liveHudNotice, setLiveHudNotice] = useState('');
+  const liveHudTimerRef = useRef(null);
   const isLiveStreamRef = useRef(isLiveStream);
+  const onLiveStateChangeRef = useRef(onLiveStateChange);
+  useEffect(() => {
+    onLiveStateChangeRef.current = onLiveStateChange;
+  }, [onLiveStateChange]);
   useEffect(() => {
     isLiveStreamRef.current = isLiveStream;
+    onLiveStateChangeRef.current?.(isLiveStream);
   }, [isLiveStream]);
   useEffect(() => {
-    setIsLiveStream(Boolean(item?.isLive || Number(item?.liveStatus) === 1));
+    const initialLive = Boolean(item?.isLive || (item?.liveStatus != null && item?.liveStatus !== '' && Number(item?.liveStatus) === 1));
+    setIsLiveStream(initialLive);
     setIsAtLiveEdge(true);
     setLiveDelaySecs(0);
+    setLiveWindowSecs(0);
   }, [item?.id, item?.isLive, item?.liveStatus]);
+
+  const showLiveNotice = useCallback((msg) => {
+    setLiveHudNotice(msg);
+    clearTimeout(liveHudTimerRef.current);
+    liveHudTimerRef.current = setTimeout(() => setLiveHudNotice(''), 2600);
+  }, []);
 
   // Audio / Volume
   const [volume, setVolume] = useState(() => {
@@ -443,11 +462,19 @@ export default function YouTubePlayerCore({
     if (!video) return;
 
     const rotatedGateways = getRotatedWorkers();
-    const rawTarget = offlineUrl || (item?.hlsUrl && item.hlsUrl.includes('.m3u8') ? item.hlsUrl : convertDownloadUrlToHls(url || item?.url));
+    const candidateHls = item?.hlsUrl || item?.hls_url;
+    const candidateUrl = url || item?.url || item?.video_url;
+    const rawTarget = offlineUrl || (candidateHls && candidateHls.includes('.m3u8') ? candidateHls : convertDownloadUrlToHls(candidateUrl));
     const targetUrl = resolveWorkerManifestUrl(rawTarget, 0, rotatedGateways);
 
-    // Guard: Do not attempt to initialize video playback for empty URLs or PDF documents
+    // Guard: Do not attempt to initialize video playback for empty URLs, PDF documents, or raw encrypted download binaries
     if (!targetUrl || targetUrl.includes('/api/lxpdf') || targetUrl.includes('lxpdf') || targetUrl.toLowerCase().endsWith('.pdf')) {
+      return;
+    }
+    if (isEncryptedNtDownloadUrl(targetUrl)) {
+      if (typeof onResolveStreamFallback === 'function') {
+        onResolveStreamFallback();
+      }
       return;
     }
 
@@ -657,21 +684,43 @@ export default function YouTubePlayerCore({
         debug: false,
         enableWorker: true,
         backBufferLength: 30,
-        maxBufferLength: isLiveHint ? 30 : 60,
+        liveBackBufferLength: 60,
+        maxBufferLength: isLiveHint ? 24 : 60,
         maxMaxBufferLength: isLiveHint ? 45 : 60,
         maxBufferSize: 60 * 1024 * 1024,
         liveSyncDurationCount: 3,
-        liveMaxLatencyDurationCount: 10,
-        lowLatencyMode: isLiveHint,
+        liveMaxLatencyDurationCount: 8,
+        lowLatencyMode: false,
+        fragLoadingMaxRetry: 6,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingMaxRetry: 4,
+        fragLoadingRetryDelay: 1000,
         startPosition: (!isLiveHint && initialSeek > 0) ? initialSeek : -1
       });
       hlsRef.current = hls;
       hls.loadSource(targetUrl);
       hls.attachMedia(video);
 
+      let wasDetectedLive = isLiveHint;
       hls.on(Hls.Events.LEVEL_LOADED, (e, data) => {
-        if (data?.details?.live === true) {
-          setIsLiveStream(true);
+        const playlistLive = Boolean(data?.details?.live);
+        if (playlistLive) {
+          if (!wasDetectedLive) {
+            wasDetectedLive = true;
+            setIsLiveStream(true);
+            // If folder API lacked liveStatus and player restored a stale VOD position, jump to live edge
+            if (!isLiveHint && initialSeek > 0 && typeof hls.liveSyncPosition === 'number' && isFinite(hls.liveSyncPosition)) {
+              video.currentTime = hls.liveSyncPosition;
+            }
+          }
+        } else if (wasDetectedLive) {
+          wasDetectedLive = false;
+          setIsLiveStream(false);
+          setIsAtLiveEdge(false);
+          setLiveDelaySecs(0);
+          if (data?.details?.totalduration && isFinite(data.details.totalduration)) {
+            setDuration(data.details.totalduration);
+          }
         }
       });
 
@@ -701,13 +750,82 @@ export default function YouTubePlayerCore({
           hls.currentLevel = -1;
         }
 
-        if (!isLiveHint && initialSeek > 0 && Math.abs(video.currentTime - initialSeek) > 2) {
+        if (!isLiveHint && !wasDetectedLive && initialSeek > 0 && Math.abs(video.currentTime - initialSeek) > 2) {
           video.currentTime = initialSeek;
           setCurrentTime(initialSeek);
         }
 
         video.play().catch(() => {});
       });
+
+      let attemptedResolveFallback = false;
+      const getPlayableDownloadList = () => {
+        const rawDownloads = item?.downloadUrls ?? item?.download_urls;
+        let parsed = [];
+        if (Array.isArray(rawDownloads)) {
+          parsed = rawDownloads;
+        } else if (typeof rawDownloads === 'string') {
+          try { parsed = JSON.parse(rawDownloads); } catch (_) {}
+        }
+        return Array.isArray(parsed)
+          ? parsed.filter((u) => u?.url && !isEncryptedNtDownloadUrl(u.url))
+          : [];
+      };
+
+      const attemptDirectMp4Fallback = () => {
+        const dlList = getPlayableDownloadList();
+        const savedQuality = parseInt(localStorage.getItem('global_quality') || '0', 10);
+        let preferredQualityUrl = null;
+        if (savedQuality > 0 && dlList.length > 0) {
+          const matched = dlList.find(u => {
+            const num = parseInt(u.title || u.quality || 0, 10);
+            return num === savedQuality;
+          });
+          if (matched?.url) preferredQualityUrl = matched.url;
+        }
+
+        const safeItemUrl = item?.url && !item.url.includes('.m3u8') && !isEncryptedNtDownloadUrl(item.url) ? item.url : null;
+        const safePropUrl = url && !url.includes('.m3u8') && !isEncryptedNtDownloadUrl(url) ? url : null;
+
+        const fallbackMp4 =
+          preferredQualityUrl ||
+          (dlList.length > 0 && (
+            dlList.find(u => String(u.title || u.quality || '').includes('720'))?.url ||
+            dlList.find(u => String(u.title || u.quality || '').includes('480'))?.url ||
+            dlList.find(u => String(u.title || u.quality || '').includes('360'))?.url ||
+            dlList[0]?.url
+          )) ||
+          safeItemUrl ||
+          safePropUrl;
+
+        if (fallbackMp4) {
+          const resumeTime = (video.currentTime && video.currentTime > 2) ? video.currentTime : initialSeek;
+          video.src = fallbackMp4;
+          video.addEventListener('loadedmetadata', () => {
+            applySpeed(playbackSpeedRef.current);
+            if (resumeTime > 0) {
+              video.currentTime = resumeTime;
+              setCurrentTime(resumeTime);
+            }
+            video.play().catch(() => {});
+          }, { once: true });
+
+          if (dlList.length > 0) {
+            const opts = dlList.map((u) => {
+              const num = parseInt(u.title || u.quality || 0, 10);
+              const h = !isNaN(num) && num > 0 ? num : 720;
+              return { id: h, label: `${h}p`, height: h, url: u.url };
+            }).sort((a, b) => b.height - a.height);
+            setQualityLevels(opts);
+            if (savedQuality > 0) {
+              const matched = opts.find(o => o.height === savedQuality);
+              if (matched) setCurrentQuality(savedQuality);
+            }
+          }
+          return true;
+        }
+        return false;
+      };
 
       hls.on(Hls.Events.ERROR, (e, data) => {
         if (data.fatal) {
@@ -718,62 +836,24 @@ export default function YouTubePlayerCore({
             data.response?.code === 404;
 
           if (isManifestFailure) {
-            console.warn('[Player] HLS manifest load failed, attempting direct MP4 stream fallback...', data);
+            console.warn('[Player] HLS manifest load failed, attempting stream recovery...', data);
             try { hls.destroy(); } catch (_) {}
             hlsRef.current = null;
 
-            let dlList = [];
-            if (Array.isArray(item?.downloadUrls)) {
-              dlList = item.downloadUrls;
-            } else if (typeof item?.downloadUrls === 'string') {
-              try { dlList = JSON.parse(item.downloadUrls); } catch (_) {}
-            }
-
-            const savedQuality = parseInt(localStorage.getItem('global_quality') || '0', 10);
-            let preferredQualityUrl = null;
-            if (savedQuality > 0 && dlList.length > 0) {
-              const matched = dlList.find(u => {
-                const num = parseInt(u.title || u.quality || 0, 10);
-                return num === savedQuality;
+            if (typeof onResolveStreamFallback === 'function' && !attemptedResolveFallback) {
+              attemptedResolveFallback = true;
+              onResolveStreamFallback().then((freshUrl) => {
+                if (isDisposed) return;
+                if (!freshUrl || freshUrl === targetUrl) {
+                  attemptDirectMp4Fallback();
+                }
+              }).catch(() => {
+                if (!isDisposed) attemptDirectMp4Fallback();
               });
-              if (matched?.url) preferredQualityUrl = matched.url;
+              return;
             }
 
-            const fallbackMp4 =
-              preferredQualityUrl ||
-              (dlList.length > 0 && (
-                dlList.find(u => String(u.title || u.quality || '').includes('720'))?.url ||
-                dlList.find(u => String(u.title || u.quality || '').includes('480'))?.url ||
-                dlList.find(u => String(u.title || u.quality || '').includes('360'))?.url ||
-                dlList[0]?.url
-              )) ||
-              (item?.url && !item.url.includes('.m3u8') ? item.url : null) ||
-              (url && !url.includes('.m3u8') ? url : null);
-
-            if (fallbackMp4) {
-              const resumeTime = (video.currentTime && video.currentTime > 2) ? video.currentTime : initialSeek;
-              video.src = fallbackMp4;
-              video.addEventListener('loadedmetadata', () => {
-                applySpeed(playbackSpeedRef.current);
-                if (resumeTime > 0) {
-                  video.currentTime = resumeTime;
-                  setCurrentTime(resumeTime);
-                }
-                video.play().catch(() => {});
-              }, { once: true });
-
-              if (dlList.length > 0) {
-                const opts = dlList.map((u) => {
-                  const num = parseInt(u.title || u.quality || 0, 10);
-                  const h = !isNaN(num) && num > 0 ? num : 720;
-                  return { id: h, label: `${h}p`, height: h, url: u.url };
-                }).sort((a, b) => b.height - a.height);
-                setQualityLevels(opts);
-                if (savedQuality > 0) {
-                  const matched = opts.find(o => o.height === savedQuality);
-                  if (matched) setCurrentQuality(savedQuality);
-                }
-              }
+            if (attemptDirectMp4Fallback()) {
               return;
             }
           }
@@ -794,12 +874,14 @@ export default function YouTubePlayerCore({
         video.play().catch(() => {});
       }, { once: true });
 
+      const rawDownloads = item?.downloadUrls ?? item?.download_urls;
       let dlList = [];
-      if (Array.isArray(item?.downloadUrls)) {
-        dlList = item.downloadUrls;
-      } else if (typeof item?.downloadUrls === 'string') {
-        try { dlList = JSON.parse(item.downloadUrls); } catch (_) {}
+      if (Array.isArray(rawDownloads)) {
+        dlList = rawDownloads;
+      } else if (typeof rawDownloads === 'string') {
+        try { dlList = JSON.parse(rawDownloads); } catch (_) {}
       }
+      dlList = Array.isArray(dlList) ? dlList.filter((u) => u?.url && !isEncryptedNtDownloadUrl(u.url)) : [];
       if (dlList.length > 0) {
         const opts = dlList.map((u) => {
           const num = parseInt(u.title || u.quality || 0, 10);
@@ -851,6 +933,46 @@ export default function YouTubePlayerCore({
       }).then((sub) => { appStateSub = sub; }).catch(() => {});
     }
 
+    const syncLiveMetrics = () => {
+      if (!isLiveStreamRef.current && video.duration !== Infinity) return;
+      let liveEnd = 0;
+      let windowSpan = 0;
+
+      if (video.seekable && video.seekable.length > 0) {
+        const sStart = video.seekable.start(0);
+        const sEnd = video.seekable.end(video.seekable.length - 1);
+        if (isFinite(sStart) && isFinite(sEnd) && sEnd > sStart) {
+          windowSpan = Math.max(0, Math.round(sEnd - sStart));
+          liveEnd = sEnd;
+        }
+      }
+
+      if (hlsRef.current && typeof hlsRef.current.liveSyncPosition === 'number' && isFinite(hlsRef.current.liveSyncPosition)) {
+        liveEnd = Math.max(liveEnd, hlsRef.current.liveSyncPosition);
+      } else if (shakaRef.current && typeof shakaRef.current.seekRange === 'function') {
+        const sr = shakaRef.current.seekRange();
+        if (sr && isFinite(sr.end)) {
+          liveEnd = sr.end;
+          if (isFinite(sr.start)) windowSpan = Math.max(0, Math.round(sr.end - sr.start));
+        }
+      }
+
+      if (windowSpan > 0) setLiveWindowSecs(windowSpan);
+
+      if (liveEnd > 0 && isFinite(liveEnd)) {
+        const delay = Math.max(0, Math.round(liveEnd - video.currentTime));
+        setLiveDelaySecs(delay);
+        const atEdge = delay <= 10;
+        setIsAtLiveEdge(atEdge);
+
+        // Prevent buffer stalls by smoothly resetting speed to 1.0x upon catching up to the live edge
+        if (delay <= 4 && playbackSpeedRef.current > 1.01 && !isLongPressing.current && !video.paused) {
+          applySpeed(1);
+          showLiveNotice('Caught up to Live • 1x');
+        }
+      }
+    };
+
     const onTimeUpdate = () => {
       setCurrentTime(video.currentTime);
       if (video.buffered.length > 0) {
@@ -863,23 +985,7 @@ export default function YouTubePlayerCore({
         }
         setBufferedEnd(currentEnd || video.buffered.end(video.buffered.length - 1));
       }
-
-      if (isLiveStreamRef.current || video.duration === Infinity) {
-        let liveEnd = 0;
-        if (hlsRef.current && typeof hlsRef.current.liveSyncPosition === 'number' && isFinite(hlsRef.current.liveSyncPosition)) {
-          liveEnd = hlsRef.current.liveSyncPosition;
-        } else if (shakaRef.current && typeof shakaRef.current.seekRange === 'function') {
-          const sr = shakaRef.current.seekRange();
-          if (sr && isFinite(sr.end)) liveEnd = sr.end;
-        } else if (video.seekable && video.seekable.length > 0) {
-          liveEnd = video.seekable.end(video.seekable.length - 1);
-        }
-        if (liveEnd > 0 && isFinite(liveEnd)) {
-          const delay = Math.max(0, Math.round(liveEnd - video.currentTime));
-          setLiveDelaySecs(delay);
-          setIsAtLiveEdge(delay <= 12);
-        }
-      }
+      syncLiveMetrics();
     };
     const onDurationChange = () => {
       if (video.duration === Infinity) {
@@ -962,6 +1068,7 @@ export default function YouTubePlayerCore({
     video.addEventListener('ended', onEnded);
 
     const posInterval = setInterval(savePosition, 3000);
+    const liveInterval = setInterval(syncLiveMetrics, 1000);
     const watchInterval = setInterval(() => {
       if (video && !video.paused) flushWatchTime();
     }, 30000);
@@ -978,10 +1085,16 @@ export default function YouTubePlayerCore({
         navigator.mediaSession.setActionHandler('play', () => video.play().catch(() => {}));
         navigator.mediaSession.setActionHandler('pause', () => video.pause());
         navigator.mediaSession.setActionHandler('seekbackward', (details) => {
-          video.currentTime = Math.max(0, video.currentTime - (details.seekOffset || 10));
+          const offset = details.seekOffset || 10;
+          const minT = (video.seekable && video.seekable.length > 0) ? video.seekable.start(0) : 0;
+          video.currentTime = Math.max(minT, video.currentTime - offset);
         });
         navigator.mediaSession.setActionHandler('seekforward', (details) => {
-          video.currentTime = Math.min(video.duration || Infinity, video.currentTime + (details.seekOffset || 10));
+          const offset = details.seekOffset || 10;
+          const maxT = (isLiveStreamRef.current && hlsRef.current?.liveSyncPosition)
+            ? hlsRef.current.liveSyncPosition
+            : (isFinite(video.duration) ? video.duration : (video.seekable?.length ? video.seekable.end(video.seekable.length - 1) : video.currentTime));
+          video.currentTime = Math.min(maxT, video.currentTime + offset);
         });
       } catch (_) {}
     }
@@ -991,6 +1104,7 @@ export default function YouTubePlayerCore({
       flushWatchTime();
       releaseLock();
       clearInterval(posInterval);
+      clearInterval(liveInterval);
       clearInterval(watchInterval);
       if (appStateSub) appStateSub.remove();
       video.removeEventListener('timeupdate', onTimeUpdate);
@@ -1014,7 +1128,7 @@ export default function YouTubePlayerCore({
         ImmersiveMode.setVideoPlaying({ playing: false }).catch(() => {});
       }
     };
-  }, [isReady, offlineUrl, url, item?.hlsUrl, storageKey, savePosition, flushWatchTime, item?.duration, applySpeed, liveReloadNonce]);
+  }, [isReady, offlineUrl, url, item?.hlsUrl, item?.hls_url, storageKey, savePosition, flushWatchTime, item?.duration, applySpeed, liveReloadNonce, onResolveStreamFallback, showLiveNotice]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 5. Scrim Auto-Hide Timer
@@ -1046,6 +1160,92 @@ export default function YouTubePlayerCore({
       showControls();
     }
   }, [isControlsVisible, isScreenLocked, showControls]);
+
+  const getLiveSeekBounds = useCallback(() => {
+    const video = videoRef.current;
+    let start = null;
+    let end = null;
+
+    if (video?.seekable && video.seekable.length > 0) {
+      const s = video.seekable.start(0);
+      const e = video.seekable.end(video.seekable.length - 1);
+      if (isFinite(s) && isFinite(e) && e > s) {
+        start = s;
+        end = e;
+      }
+    }
+
+    if (hlsRef.current && typeof hlsRef.current.liveSyncPosition === 'number' && isFinite(hlsRef.current.liveSyncPosition)) {
+      const syncPos = hlsRef.current.liveSyncPosition;
+      if (end == null || syncPos > end) end = syncPos;
+      if (start == null) start = Math.max(0, end - 30);
+    } else if (shakaRef.current && typeof shakaRef.current.seekRange === 'function') {
+      const sr = shakaRef.current.seekRange();
+      if (sr && isFinite(sr.start) && isFinite(sr.end) && sr.end > sr.start) {
+        start = sr.start;
+        end = sr.end;
+      }
+    }
+
+    if (start != null && end != null && end > start) {
+      return { start, end };
+    }
+    return null;
+  }, []);
+
+  const handleGoLive = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    let targetLivePos = null;
+    if (hlsRef.current && typeof hlsRef.current.liveSyncPosition === 'number' && isFinite(hlsRef.current.liveSyncPosition)) {
+      targetLivePos = hlsRef.current.liveSyncPosition;
+    } else if (shakaRef.current && typeof shakaRef.current.seekRange === 'function') {
+      const sr = shakaRef.current.seekRange();
+      if (sr && isFinite(sr.end)) targetLivePos = Math.max(sr.start, sr.end - 2);
+    } else {
+      const bounds = getLiveSeekBounds();
+      if (bounds) targetLivePos = Math.max(bounds.start, bounds.end - 2);
+    }
+    if (targetLivePos != null && isFinite(targetLivePos)) {
+      video.currentTime = targetLivePos;
+      setCurrentTime(targetLivePos);
+    }
+    setIsAtLiveEdge(true);
+    setLiveDelaySecs(0);
+    video.play().catch(() => {});
+  }, [getLiveSeekBounds]);
+
+  const handleReconnectLive = useCallback(() => {
+    setIsBuffering(true);
+    showLiveNotice('Reconnecting live stream...');
+    setLiveReloadNonce((n) => n + 1);
+  }, [showLiveNotice]);
+
+  const seekByDelta = useCallback((deltaSecs) => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    if (isLiveStreamRef.current) {
+      const bounds = getLiveSeekBounds();
+      if (!bounds) return;
+      const liveCap = (hlsRef.current && typeof hlsRef.current.liveSyncPosition === 'number' && isFinite(hlsRef.current.liveSyncPosition))
+        ? Math.max(bounds.end - 1, hlsRef.current.liveSyncPosition)
+        : Math.max(bounds.start, bounds.end - 1);
+      const minFloor = bounds.start + 0.5;
+      const nextTime = Math.max(minFloor, Math.min(liveCap, video.currentTime + deltaSecs));
+      video.currentTime = nextTime;
+      setCurrentTime(nextTime);
+      const delay = Math.max(0, Math.round(liveCap - nextTime));
+      setLiveDelaySecs(delay);
+      setIsAtLiveEdge(delay <= 10);
+      return;
+    }
+
+    const dur = isFinite(video.duration) && video.duration > 0 ? video.duration : (duration || item?.duration || Infinity);
+    const nextTime = Math.max(0, Math.min(dur, video.currentTime + deltaSecs));
+    video.currentTime = nextTime;
+    setCurrentTime(nextTime);
+  }, [getLiveSeekBounds, duration, item?.duration]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 6. Touch Gestures (Double-tap 10s, Long-press 2x, Swipes)
@@ -1097,12 +1297,7 @@ export default function YouTubePlayerCore({
         clearTimeout(singleTapTimer.current);
         const video = videoRef.current;
         if (video) {
-          const seekAmt = 10;
-          if (side === 'left') {
-            video.currentTime = Math.max(0, video.currentTime - seekAmt);
-          } else {
-            video.currentTime = Math.min(video.duration || Infinity, video.currentTime + seekAmt);
-          }
+          seekByDelta(side === 'left' ? -10 : 10);
           setSkipRipple({ side, seconds: 10, key: now });
           setTimeout(() => setSkipRipple(null), 650);
           showControls();
@@ -1201,7 +1396,7 @@ export default function YouTubePlayerCore({
         case 'j':
         case 'J':
           e.preventDefault();
-          video.currentTime = Math.max(0, video.currentTime - 10);
+          seekByDelta(-10);
           setSkipRipple({ side: 'left', seconds: 10, key: Date.now() });
           setTimeout(() => setSkipRipple(null), 650);
           showControls();
@@ -1209,19 +1404,19 @@ export default function YouTubePlayerCore({
         case 'l':
         case 'L':
           e.preventDefault();
-          video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 10);
+          seekByDelta(10);
           setSkipRipple({ side: 'right', seconds: 10, key: Date.now() });
           setTimeout(() => setSkipRipple(null), 650);
           showControls();
           break;
         case 'ArrowLeft':
           e.preventDefault();
-          video.currentTime = Math.max(0, video.currentTime - 5);
+          seekByDelta(-5);
           showControls();
           break;
         case 'ArrowRight':
           e.preventDefault();
-          video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 5);
+          seekByDelta(5);
           showControls();
           break;
         case 'ArrowUp':
@@ -1287,50 +1482,11 @@ export default function YouTubePlayerCore({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showControls, applySpeed]);
+  }, [showControls, applySpeed, seekByDelta]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 9. Precision Scrubber & Live Edge Sync
   // ──────────────────────────────────────────────────────────────────────────
-  const getLiveSeekBounds = () => {
-    const video = videoRef.current;
-    if (video?.seekable && video.seekable.length > 0) {
-      const start = video.seekable.start(0);
-      const end = video.seekable.end(video.seekable.length - 1);
-      if (isFinite(start) && isFinite(end) && end > start) {
-        return { start, end };
-      }
-    }
-    return null;
-  };
-
-  const handleGoLive = useCallback(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    let targetLivePos = null;
-    if (hlsRef.current && typeof hlsRef.current.liveSyncPosition === 'number' && isFinite(hlsRef.current.liveSyncPosition)) {
-      targetLivePos = hlsRef.current.liveSyncPosition;
-    } else if (shakaRef.current && typeof shakaRef.current.seekRange === 'function') {
-      const sr = shakaRef.current.seekRange();
-      if (sr && isFinite(sr.end)) targetLivePos = Math.max(sr.start, sr.end - 2);
-    } else {
-      const bounds = getLiveSeekBounds();
-      if (bounds) targetLivePos = Math.max(bounds.start, bounds.end - 2);
-    }
-    if (targetLivePos != null && isFinite(targetLivePos)) {
-      video.currentTime = targetLivePos;
-      setCurrentTime(targetLivePos);
-    }
-    setIsAtLiveEdge(true);
-    setLiveDelaySecs(0);
-    video.play().catch(() => {});
-  }, []);
-
-  const handleReconnectLive = useCallback(() => {
-    setIsBuffering(true);
-    setLiveReloadNonce((n) => n + 1);
-  }, []);
-
   const handleScrubberPreview = (clientX) => {
     const rail = scrubberRef.current;
     const shell = playerShellRef.current;
@@ -1340,10 +1496,14 @@ export default function YouTubePlayerCore({
 
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
     let targetTime = 0;
+    let liveOffset = 0;
+    let isNearLiveEdge = false;
     if (isLiveStream) {
       const bounds = getLiveSeekBounds();
       if (!bounds) return;
       targetTime = bounds.start + ratio * (bounds.end - bounds.start);
+      liveOffset = Math.max(0, Math.round(bounds.end - targetTime));
+      isNearLiveEdge = ratio >= 0.97 || liveOffset <= 10;
     } else {
       const dur = videoRef.current?.duration || duration || item.duration || 0;
       if (!isFinite(dur) || dur <= 0) return;
@@ -1355,7 +1515,9 @@ export default function YouTubePlayerCore({
     setCurrentTime(targetTime);
     setScrubPreview({
       x: Math.max(75, Math.min(shellRect.width - 75, relX)),
-      time: targetTime
+      time: targetTime,
+      liveOffset,
+      isNearLiveEdge
     });
   };
 
@@ -1369,9 +1531,16 @@ export default function YouTubePlayerCore({
       const bounds = getLiveSeekBounds();
       if (!bounds) return;
       const targetTime = bounds.start + ratio * (bounds.end - bounds.start);
-      video.currentTime = targetTime;
-      setCurrentTime(targetTime);
-      setIsAtLiveEdge(bounds.end - targetTime <= 12);
+      const liveOffset = Math.max(0, Math.round(bounds.end - targetTime));
+      if (ratio >= 0.97 || liveOffset <= 10) {
+        handleGoLive();
+        return;
+      }
+      const clamped = Math.max(bounds.start + 0.5, targetTime);
+      video.currentTime = clamped;
+      setCurrentTime(clamped);
+      setLiveDelaySecs(liveOffset);
+      setIsAtLiveEdge(false);
       return;
     }
     const dur = video.duration || duration || item.duration || 0;
@@ -1442,7 +1611,7 @@ export default function YouTubePlayerCore({
   // Timestamp Toggle: Watched vs Remaining (or Live DVR offset)
   const formattedTimeDisplay = useMemo(() => {
     if (isLiveStream) {
-      return isAtLiveEdge ? 'LIVE' : `-${formatSeekTime(liveDelaySecs)} · Go Live`;
+      return isAtLiveEdge ? 'LIVE' : `-${formatSeekTime(liveDelaySecs)}`;
     }
     if (showRemainingTime) {
       const rem = Math.max(0, duration - currentTime);
@@ -1457,8 +1626,8 @@ export default function YouTubePlayerCore({
     const bounds = getLiveSeekBounds();
     if (bounds && (bounds.end - bounds.start) > 5) {
       const span = bounds.end - bounds.start;
-      progressRatio = Math.max(0, Math.min(100, ((currentTime - bounds.start) / span) * 100));
-      bufferRatio = Math.max(0, Math.min(100, ((bufferedEnd - bounds.start) / span) * 100));
+      progressRatio = isAtLiveEdge ? 100 : Math.max(0, Math.min(100, ((currentTime - bounds.start) / span) * 100));
+      bufferRatio = Math.max(progressRatio, Math.min(100, ((bufferedEnd - bounds.start) / span) * 100));
     } else {
       progressRatio = isAtLiveEdge ? 100 : 85;
       bufferRatio = 100;
@@ -1473,7 +1642,7 @@ export default function YouTubePlayerCore({
   return (
     <div
       ref={playerShellRef}
-      className={`yt-player-shell ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
+      className={`yt-player-shell ${isLiveStream ? 'live-mode' : ''} ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
       onMouseMove={showControls}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUpOrCancel}
@@ -1548,12 +1717,20 @@ export default function YouTubePlayerCore({
         </div>
       )}
 
+      {/* Live Stream HUD Notice */}
+      {!speedHud && liveHudNotice && (
+        <div className="yt-speed-hud-pill yt-live-hud-pill">
+          <Radio size={13} />
+          <span>{liveHudNotice}</span>
+        </div>
+      )}
+
       {/* Double Tap Seek Ripple */}
       {skipRipple && (
         <div key={skipRipple.key} className={`yt-seek-ripple ${skipRipple.side}`}>
           <div className="yt-seek-ripple-content">
             <div className="yt-seek-ripple-arrows">
-              {skipRipple.side === 'left' ? <RotateCcw size={28} /> : <RotateCcw size={28} style={{ transform: 'scaleX(-1)' }} />}
+              {skipRipple.side === 'left' ? <RotateCcw size={28} /> : <RotateCw size={28} />}
             </div>
             <span className="yt-seek-ripple-label">{skipRipple.seconds} seconds</span>
           </div>
@@ -1589,6 +1766,9 @@ export default function YouTubePlayerCore({
           <div><strong>Buffer:</strong> {statsData.bufferLength}</div>
           <div><strong>Dropped Frames:</strong> {statsData.droppedFrames} / {statsData.totalFrames}</div>
           <div><strong>Speed:</strong> {playbackSpeed}x</div>
+          {isLiveStream && (
+            <div><strong>DVR Window:</strong> {liveWindowSecs > 0 ? formatSeekTime(liveWindowSecs) : 'Live'} ({isAtLiveEdge ? 'Live Edge' : `-${formatSeekTime(liveDelaySecs)}`})</div>
+          )}
         </div>
       )}
 
@@ -1609,10 +1789,10 @@ export default function YouTubePlayerCore({
                   e.stopPropagation();
                   handleGoLive();
                 }}
-                title={isAtLiveEdge ? 'Live broadcast' : 'Click to jump to live edge'}
+                title={isAtLiveEdge ? 'Live broadcast' : 'Click to jump back to live'}
               >
                 <span className="yt-live-dot" />
-                <span>{isAtLiveEdge ? 'LIVE' : 'BEHIND LIVE'}</span>
+                <span>{isAtLiveEdge ? 'LIVE' : `DVR · -${formatSeekTime(liveDelaySecs)}`}</span>
               </button>
             )}
             {isOfflineStream && (
@@ -1644,14 +1824,31 @@ export default function YouTubePlayerCore({
 
         {/* Center Stage Playback Cluster */}
         <div className="yt-center-cluster yt-scrim-interactive">
-          <button
-            className="yt-center-skip-btn"
-            disabled={!hasPrev}
-            onClick={(e) => { e.stopPropagation(); onPrev?.(); }}
-            title="Previous Lecture"
-          >
-            <SkipBack size={20} />
-          </button>
+          {hasPrev || hasNext ? (
+            <button
+              className="yt-center-skip-btn"
+              disabled={!hasPrev}
+              onClick={(e) => { e.stopPropagation(); onPrev?.(); }}
+              title="Previous Lecture"
+            >
+              <SkipBack size={20} />
+            </button>
+          ) : (
+            <button
+              className="yt-center-skip-btn yt-center-seek-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                seekByDelta(-10);
+                setSkipRipple({ side: 'left', seconds: 10, key: Date.now() });
+                setTimeout(() => setSkipRipple(null), 650);
+                showControls();
+              }}
+              title="Rewind 10s"
+            >
+              <RotateCcw size={19} />
+              <span className="yt-center-seek-num">10</span>
+            </button>
+          )}
 
           <button
             className="yt-big-play-btn"
@@ -1669,14 +1866,32 @@ export default function YouTubePlayerCore({
             {isPlaying ? <Pause size={34} /> : <Play size={34} style={{ marginLeft: 3 }} />}
           </button>
 
-          <button
-            className="yt-center-skip-btn"
-            disabled={!hasNext}
-            onClick={(e) => { e.stopPropagation(); onNext?.(); }}
-            title="Next Lecture"
-          >
-            <SkipForward size={20} />
-          </button>
+          {hasPrev || hasNext ? (
+            <button
+              className="yt-center-skip-btn"
+              disabled={!hasNext}
+              onClick={(e) => { e.stopPropagation(); onNext?.(); }}
+              title="Next Lecture"
+            >
+              <SkipForward size={20} />
+            </button>
+          ) : (
+            <button
+              className="yt-center-skip-btn yt-center-seek-btn"
+              disabled={isLiveStream && isAtLiveEdge}
+              onClick={(e) => {
+                e.stopPropagation();
+                seekByDelta(10);
+                setSkipRipple({ side: 'right', seconds: 10, key: Date.now() });
+                setTimeout(() => setSkipRipple(null), 650);
+                showControls();
+              }}
+              title={isLiveStream && isAtLiveEdge ? 'Already at Live Edge' : 'Forward 10s'}
+            >
+              <RotateCw size={19} />
+              <span className="yt-center-seek-num">10</span>
+            </button>
+          )}
         </div>
 
         {/* Bottom Timeline & Controls */}
@@ -1716,7 +1931,13 @@ export default function YouTubePlayerCore({
           >
             {scrubPreview && (
               <div className="yt-scrubber-preview" style={{ left: `${scrubPreview.x}px` }}>
-                <span className="yt-preview-time">{formatSeekTime(scrubPreview.time)}</span>
+                {isLiveStream ? (
+                  <span className={`yt-preview-time ${scrubPreview.isNearLiveEdge ? 'yt-preview-live' : ''}`}>
+                    {scrubPreview.isNearLiveEdge ? '● LIVE' : `-${formatSeekTime(scrubPreview.liveOffset)}`}
+                  </span>
+                ) : (
+                  <span className="yt-preview-time">{formatSeekTime(scrubPreview.time)}</span>
+                )}
               </div>
             )}
 
@@ -1781,20 +2002,35 @@ export default function YouTubePlayerCore({
                 </div>
               </div>
 
-              {/* Live Indicator / Go Live Button OR Timestamp Toggle */}
+              {/* YouTube-Style Live Indicator / Go Live Button OR Timestamp Toggle */}
               {isLiveStream ? (
-                <button
-                  type="button"
-                  className={`yt-live-sync-btn ${isAtLiveEdge ? 'at-edge' : 'behind'}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleGoLive();
-                  }}
-                  title={isAtLiveEdge ? 'Synced to Live Edge' : 'Jump back to Live Edge'}
-                >
-                  <span className="yt-live-dot" />
-                  <span>{formattedTimeDisplay}</span>
-                </button>
+                <div className="yt-live-controls-group">
+                  <button
+                    type="button"
+                    className={`yt-live-sync-btn ${isAtLiveEdge ? 'at-edge' : 'behind'}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleGoLive();
+                    }}
+                    title={isAtLiveEdge ? 'Synced to Live Edge' : 'Click to jump back to Live'}
+                  >
+                    <span className="yt-live-dot" />
+                    <span>LIVE</span>
+                  </button>
+                  {!isAtLiveEdge && (
+                    <button
+                      type="button"
+                      className="yt-live-offset-pill"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleGoLive();
+                      }}
+                      title="Behind live edge • Click to catch up"
+                    >
+                      {formattedTimeDisplay}
+                    </button>
+                  )}
+                </div>
               ) : (
                 <button
                   className={`yt-timestamp-btn ${showRemainingTime ? 'yt-timestamp-remaining' : ''}`}
@@ -1813,7 +2049,7 @@ export default function YouTubePlayerCore({
               {isLiveStream && (
                 <button
                   type="button"
-                  className="yt-icon-btn"
+                  className={`yt-icon-btn ${isBuffering ? 'yt-reconnect-spinning' : ''}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleReconnectLive();

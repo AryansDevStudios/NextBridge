@@ -140,3 +140,126 @@ test('resolves PDFs through EduVibe before attempting native content details', a
     globalThis.fetch = originalFetch;
   }
 });
+
+test('derives valid HLS URLs for numeric channel VODs, avoids bogus video_VOD HLS, and keeps empty live_status null', async () => {
+  globalThis.fetch = async (input) => {
+    const requestUrl = String(input);
+    if (requestUrl.includes('/documents/edu_auth_sync/nexttoppers')) {
+      return firestoreResponse();
+    }
+    if (requestUrl === 'https://course.nexttoppers.com/course/all-content') {
+      return jsonResponse({
+        success: true,
+        data: [
+          {
+            type: 'video',
+            entity_id: '35013',
+            title: 'Channel VOD 20-digit',
+            data: {
+              id: '35013',
+              video_type: 4,
+              live_status: '',
+              duration: 6920,
+              download_urls: JSON.stringify([
+                {
+                  title: '240',
+                  url: 'https://dylnd2lqy6eys.cloudfront.net/file_library/videos/download/4942254/1796304750_8794749308695299/17963044795582694521_240',
+                },
+              ]),
+            },
+          },
+          {
+            type: 'video',
+            entity_id: '34267',
+            title: 'Uploaded VOD',
+            data: {
+              id: '34267',
+              video_type: 4,
+              live_status: null,
+              duration: 140,
+              download_urls: JSON.stringify([
+                {
+                  title: '240p30',
+                  url: 'https://dylnd2lqy6eys.cloudfront.net/file_library/videos/download/4930705/1795191838_5109756400907026/1795175849634_428704373158664800_video_VOD240p30',
+                },
+              ]),
+            },
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected upstream request: ${requestUrl}`);
+  };
+
+  try {
+    const response = await worker.fetch(
+      new Request('https://worker.test/nt/api/folder?courseId=248&folderId=23348'),
+      {},
+      {},
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(body.items[0].hlsUrl, 'https://dbil3go8szhu6.cloudfront.net/file_library/videos/channel_vod_non_drm_hls/4942254/17963044795582694521/17963044795582694521_694521.m3u8');
+    assert.equal(body.items[0].url, body.items[0].hlsUrl);
+    assert.equal(body.items[0].liveStatus, null);
+    assert.equal(body.items[0].needsVideoResolve, false);
+
+    assert.equal(body.items[1].hlsUrl, null);
+    assert.equal(body.items[1].liveStatus, null);
+    assert.equal(body.items[1].needsVideoResolve, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('resolve-video falls back to EduVibe when native details lack a playable HLS URL', async () => {
+  globalThis.fetch = async (input) => {
+    const requestUrl = String(input);
+    if (requestUrl.includes('/documents/edu_auth_sync/nexttoppers')) {
+      return firestoreResponse();
+    }
+    if (requestUrl.startsWith('https://course.nexttoppers.com/course/content-details?')) {
+      return jsonResponse({
+        success: true,
+        data: {
+          id: '34267',
+          video_type: 4,
+          download_urls: JSON.stringify([
+            {
+              title: '240p30',
+              url: 'https://dylnd2lqy6eys.cloudfront.net/file_library/videos/download/4930705/1795191838_5109756400907026/1795175849634_428704373158664800_video_VOD240p30',
+            },
+          ]),
+        },
+      });
+    }
+    if (requestUrl.startsWith('https://api.eduvibe.cc.cd/nt/video-details?')) {
+      return jsonResponse({
+        success: true,
+        data: {
+          id: '34267',
+          video_type: 4,
+          file_url: 'https://dylnd2lqy6eys.cloudfront.net/file_library/videos/vod_non_drm_ios/4930705/1795175862_6002354787888545/s/1795175849634_428704373158664800_video_VOD.m3u8',
+        },
+      });
+    }
+    throw new Error(`Unexpected upstream request: ${requestUrl}`);
+  };
+
+  try {
+    const response = await worker.fetch(
+      new Request('https://worker.test/nt/api/resolve-video?contentId=34267&courseId=248'),
+      {},
+      {},
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(body.source, 'eduvibe');
+    assert.equal(body.hlsUrl, 'https://dylnd2lqy6eys.cloudfront.net/file_library/videos/vod_non_drm_ios/4930705/1795175862_6002354787888545/s/1795175849634_428704373158664800_video_VOD.m3u8');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

@@ -454,10 +454,10 @@ async function handleNtFolder(url) {
               bestMp4 = parsedDownloadUrls[0]?.url;
             }
             resolvedHlsUrl = deriveHlsStream(dataObj, primaryUrl);
-            primaryUrl = bestMp4 || resolvedHlsUrl || primaryUrl;
+            primaryUrl = resolvedHlsUrl || bestMp4 || primaryUrl;
           }
 
-          const liveStatus = dataObj.live_status != null ? Number(dataObj.live_status) : null;
+          const liveStatus = (dataObj.live_status != null && dataObj.live_status !== '') ? Number(dataObj.live_status) : null;
           items.push({
             id: itemId,
             title,
@@ -474,7 +474,7 @@ async function handleNtFolder(url) {
             liveFrom: dataObj.live_from || null,
             liveTo: dataObj.live_to || null,
             isLive: liveStatus === 1,
-            needsVideoResolve: !primaryUrl && !resolvedHlsUrl,
+            needsVideoResolve: !isYouTube && !(resolvedHlsUrl && resolvedHlsUrl.includes('.m3u8')) && !(primaryUrl && primaryUrl.includes('.m3u8')),
           });
         }
       }
@@ -551,45 +551,20 @@ async function handleNtResolvePdf(url) {
   }, 502);
 }
 
-/**
- * Resolves NextToppers video URLs on demand (fixes video_type: 4 / live lectures where all-content omits download_urls)
- */
-async function handleNtResolveVideo(url, request, env, ctx) {
-  const contentId = url.searchParams.get('contentId') || url.searchParams.get('content_id');
-  const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id');
+function buildResolvedVideoPayload(details, contentId, courseId, source) {
+  const candidateUrls = [
+    details.hls_url,
+    details.hlsUrl,
+    details.video_url,
+    details.file_url,
+    details.url,
+  ]
+    .map((v) => String(v || '').trim())
+    .filter(Boolean);
 
-  if (!contentId || !courseId) {
-    return jsonResponse({ success: false, message: 'Missing contentId or courseId parameter' }, 400);
-  }
-
-  let details;
-  let source;
-  let nativeError;
-  try {
-    details = await fetchNativeContentObj(contentId, courseId);
-    if (!details.file_url && !details.video_url && !details.url && !details.download_urls) {
-      throw new Error('NextToppers returned no video URL');
-    }
-    source = 'nexttoppers';
-  } catch (err) {
-    nativeError = err;
-    try {
-      details = await fetchEduVibeContentObj(contentId, courseId);
-      if (!details.file_url && !details.video_url && !details.url && !details.download_urls) {
-        throw new Error('EduVibe returned no video URL');
-      }
-      source = 'eduvibe';
-    } catch (fallbackError) {
-      return jsonResponse({
-        success: false,
-        message: `Video resolution failed. NextToppers: ${nativeError.message}; EduVibe: ${fallbackError.message}`,
-      }, 502);
-    }
-  }
-
-  let rawUrl = String(details.file_url || details.video_url || details.url || '').trim();
+  const rawUrl = candidateUrls.find((v) => v.includes('.m3u8')) || candidateUrls[0] || '';
   const thumbUrl = String(details.thumbnail || '').trim();
-  const liveStatus = details.live_status != null ? Number(details.live_status) : null;
+  const liveStatus = (details.live_status != null && details.live_status !== '') ? Number(details.live_status) : null;
   const isLive = liveStatus === 1;
 
   // Normalize bare 11-char YouTube IDs or thumbnails
@@ -603,14 +578,10 @@ async function handleNtResolveVideo(url, request, env, ctx) {
     }
   }
 
-  let hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(details, rawUrl);
-  let finalUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || rawUrl);
+  const hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(details, rawUrl);
+  const finalUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || rawUrl);
 
-  if (!finalUrl) {
-    return jsonResponse({ success: false, message: 'Video stream URL not yet published' }, 404);
-  }
-
-  const payload = {
+  return {
     success: true,
     contentId: String(contentId),
     courseId: String(courseId),
@@ -628,10 +599,67 @@ async function handleNtResolveVideo(url, request, env, ctx) {
     source,
     timestamp: Date.now(),
   };
+}
 
-  return jsonResponse(payload, 200, {
-    'Cache-Control': (liveStatus === 0 || liveStatus === 1) ? 'no-store, no-cache' : 'public, max-age=3600',
-  });
+/**
+ * Resolves NextToppers video URLs on demand (fixes video_type: 4 / live lectures where all-content omits download_urls)
+ */
+async function handleNtResolveVideo(url, request, env, ctx) {
+  const contentId = url.searchParams.get('contentId') || url.searchParams.get('content_id');
+  const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id');
+
+  if (!contentId || !courseId) {
+    return jsonResponse({ success: false, message: 'Missing contentId or courseId parameter' }, 400);
+  }
+
+  let nativePayload = null;
+  let nativeError = null;
+  try {
+    const details = await fetchNativeContentObj(contentId, courseId);
+    if (!details.file_url && !details.video_url && !details.url && !details.download_urls && !details.hls_url) {
+      throw new Error('NextToppers returned no video URL');
+    }
+    const candidate = buildResolvedVideoPayload(details, contentId, courseId, 'nexttoppers');
+    if (candidate.isYouTube || (candidate.hlsUrl && candidate.hlsUrl.includes('.m3u8'))) {
+      return jsonResponse(candidate, 200, {
+        'Cache-Control': (candidate.liveStatus === 0 || candidate.liveStatus === 1) ? 'no-store, no-cache' : 'public, max-age=3600',
+      });
+    }
+    nativePayload = candidate;
+  } catch (err) {
+    nativeError = err;
+  }
+
+  let fallbackError = null;
+  try {
+    const details = await fetchEduVibeContentObj(contentId, courseId);
+    if (!details.file_url && !details.video_url && !details.url && !details.download_urls && !details.hls_url) {
+      throw new Error('EduVibe returned no video URL');
+    }
+    const eduVibePayload = buildResolvedVideoPayload(details, contentId, courseId, 'eduvibe');
+    if (eduVibePayload.url) {
+      return jsonResponse(eduVibePayload, 200, {
+        'Cache-Control': (eduVibePayload.liveStatus === 0 || eduVibePayload.liveStatus === 1) ? 'no-store, no-cache' : 'public, max-age=3600',
+      });
+    }
+  } catch (err) {
+    fallbackError = err;
+  }
+
+  if (nativePayload?.url) {
+    return jsonResponse(nativePayload, 200, {
+      'Cache-Control': (nativePayload.liveStatus === 0 || nativePayload.liveStatus === 1) ? 'no-store, no-cache' : 'public, max-age=3600',
+    });
+  }
+
+  if (nativeError || fallbackError) {
+    return jsonResponse({
+      success: false,
+      message: `Video resolution failed. NextToppers: ${nativeError?.message || 'no playable stream'}; EduVibe: ${fallbackError?.message || 'no playable stream'}`,
+    }, 502);
+  }
+
+  return jsonResponse({ success: false, message: 'Video stream URL not yet published' }, 404);
 }
 
 /**
@@ -649,7 +677,7 @@ async function handleNtLive(url) {
     const ytMatch = (rawUrl || thumb).match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
     const ytId = isYtBare ? rawUrl : (ytMatch && (rawUrl.includes('youtube') || rawUrl.includes('youtu.be') || !rawUrl) ? ytMatch[1] : null);
     const hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(raw, rawUrl);
-    const liveStatus = raw.live_status != null ? Number(raw.live_status) : fallbackStatus;
+    const liveStatus = (raw.live_status != null && raw.live_status !== '') ? Number(raw.live_status) : fallbackStatus;
 
     return {
       id,
@@ -698,6 +726,9 @@ async function handleNtLive(url) {
       const arr = Array.isArray(liveRes.data.data) ? liveRes.data.data : [];
       for (const item of arr) {
         const mapped = mapLiveItem(item, 1);
+        if (courseId && courseId !== '0' && mapped.courseId && mapped.courseId !== '0' && mapped.courseId !== String(courseId)) {
+          continue;
+        }
         if (mapped.id && !seenLive.has(mapped.id)) {
           seenLive.add(mapped.id);
           liveList.push(mapped);
@@ -709,6 +740,9 @@ async function handleNtLive(url) {
       const arr = Array.isArray(upRes.data.data) ? upRes.data.data : [];
       for (const item of arr) {
         const mapped = mapLiveItem(item, 0);
+        if (courseId && courseId !== '0' && mapped.courseId && mapped.courseId !== '0' && mapped.courseId !== String(courseId)) {
+          continue;
+        }
         if (mapped.id && !seenUp.has(mapped.id)) {
           seenUp.add(mapped.id);
           upcomingList.push(mapped);
@@ -1715,6 +1749,10 @@ function deriveHlsStream(dataObj, fallbackUrl) {
   if (fallbackUrl && fallbackUrl.includes('.m3u8')) return fallbackUrl;
 
   const candidateUrls = [];
+  if (dataObj?.hls_url) candidateUrls.push(dataObj.hls_url);
+  if (dataObj?.hlsUrl) candidateUrls.push(dataObj.hlsUrl);
+  if (dataObj?.video_url) candidateUrls.push(dataObj.video_url);
+  if (dataObj?.file_url) candidateUrls.push(dataObj.file_url);
   const downloadUrls = dataObj?.download_urls;
   if (downloadUrls) {
     try {
@@ -1727,8 +1765,6 @@ function deriveHlsStream(dataObj, fallbackUrl) {
     } catch (_) {}
   }
   if (dataObj?.download_url) candidateUrls.push(dataObj.download_url);
-  if (dataObj?.file_url) candidateUrls.push(dataObj.file_url);
-  if (dataObj?.video_url) candidateUrls.push(dataObj.video_url);
   if (fallbackUrl) candidateUrls.push(fallbackUrl);
 
   for (const raw of candidateUrls) {
@@ -1736,22 +1772,22 @@ function deriveHlsStream(dataObj, fallbackUrl) {
     if (raw.includes('.m3u8')) return raw;
 
     const match3 = raw.match(
-      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/[^/]+\/([0-9a-zA-Z_-]+?)(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
+      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/[^/]+\/(\d{10,})(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
     );
     if (match3) {
       const vdcPrefix = match3[1];
       const fileHash = match3[2];
-      const suffix = fileHash.length >= 7 ? fileHash.slice(-7) : fileHash;
+      const suffix = fileHash.length >= 20 ? fileHash.slice(14) : fileHash.slice(-7);
       return `https://dbil3go8szhu6.cloudfront.net/file_library/videos/channel_vod_non_drm_hls/${vdcPrefix}/${fileHash}/${fileHash}_${suffix}.m3u8`;
     }
 
     const match2 = raw.match(
-      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/([0-9a-zA-Z_-]+?)(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
+      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/(\d{10,})(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
     );
     if (match2) {
       const vdcPrefix = match2[1];
       const fileHash = match2[2];
-      const suffix = fileHash.length >= 7 ? fileHash.slice(-7) : fileHash;
+      const suffix = fileHash.length >= 20 ? fileHash.slice(14) : fileHash.slice(-7);
       return `https://dbil3go8szhu6.cloudfront.net/file_library/videos/channel_vod_non_drm_hls/${vdcPrefix}/${fileHash}/${fileHash}_${suffix}.m3u8`;
     }
   }

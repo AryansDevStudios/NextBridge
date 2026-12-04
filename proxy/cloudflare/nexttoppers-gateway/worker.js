@@ -240,7 +240,7 @@ export default {
 
                 // CloudFront HLS (.m3u8) derivation from download_urls or native stream
                 resolvedHlsUrl = deriveHlsStream(dataObj, primaryUrl);
-                primaryUrl = bestMp4 || resolvedHlsUrl || primaryUrl;
+                primaryUrl = resolvedHlsUrl || bestMp4 || primaryUrl;
               }
 
               items.push({
@@ -491,25 +491,25 @@ function deriveHlsStream(dataObj, fallbackUrl) {
     if (typeof raw !== 'string') continue;
     if (raw.includes('.m3u8')) return raw;
 
-    // 1. 3-segment download URL: /download/<vdcPrefix>/<midFolder>/<fileHash>[_quality][.mp4]
+    // 1. 3-segment numeric channel VOD download URL: /download/<vdcPrefix>/<midFolder>/<numericHash>[_quality][.mp4]
     const match3 = raw.match(
-      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/[^/]+\/([0-9a-zA-Z_-]+?)(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
+      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/[^/]+\/(\d{10,})(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
     );
     if (match3) {
       const vdcPrefix = match3[1];
       const fileHash = match3[2];
-      const suffix = fileHash.length >= 7 ? fileHash.slice(-7) : fileHash;
+      const suffix = fileHash.length >= 20 ? fileHash.slice(14) : fileHash.slice(-7);
       return `https://dbil3go8szhu6.cloudfront.net/file_library/videos/channel_vod_non_drm_hls/${vdcPrefix}/${fileHash}/${fileHash}_${suffix}.m3u8`;
     }
 
-    // 2. 2-segment download URL: /download/<vdcPrefix>/<fileHash>[_quality][.mp4]
+    // 2. 2-segment numeric channel VOD download URL: /download/<vdcPrefix>/<numericHash>[_quality][.mp4]
     const match2 = raw.match(
-      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/([0-9a-zA-Z_-]+?)(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
+      /(?:file_library\/videos\/download|\/download\/)\/(\d+)\/(\d{10,})(?:_(?:240|360|480|720|1080|auto))?(?:\.mp4)?$/i
     );
     if (match2) {
       const vdcPrefix = match2[1];
       const fileHash = match2[2];
-      const suffix = fileHash.length >= 7 ? fileHash.slice(-7) : fileHash;
+      const suffix = fileHash.length >= 20 ? fileHash.slice(14) : fileHash.slice(-7);
       return `https://dbil3go8szhu6.cloudfront.net/file_library/videos/channel_vod_non_drm_hls/${vdcPrefix}/${fileHash}/${fileHash}_${suffix}.m3u8`;
     }
   }

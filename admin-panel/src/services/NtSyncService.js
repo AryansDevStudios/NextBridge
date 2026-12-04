@@ -2,7 +2,7 @@ const FIREBASE_RTDB_URL = 'https://nxttopperindexdb-default-rtdb.asia-southeast1
 const PAGE_SIZE = 200;
 const MAX_PAGES = 100;
 const REQUEST_TIMEOUT_MS = 15000;
-const MAX_CONCURRENT_REQUESTS = 6;
+const MAX_CONCURRENT_REQUESTS = 36;
 
 export const NT_GATEWAYS = [
   'https://nextbridgeapi.adsbackend01.workers.dev',
@@ -199,7 +199,7 @@ async function resolvePdfUrl(fetchFromWorkers, item, courseId) {
   return resolved.url;
 }
 
-export async function inspectNextToppersBatch(batch, signal, workerClient = createWorkerClient(signal)) {
+export async function inspectNextToppersBatch(batch, signal, workerClient = createWorkerClient(signal), existing = null) {
   const courseId = String(batch.original_id || String(batch.batch_id).replace(/_old$/i, ''));
   const batchId = String(batch.batch_id);
   const fetchFromWorkers = workerClient;
@@ -219,6 +219,7 @@ export async function inspectNextToppersBatch(batch, signal, workerClient = crea
       throw new Error(`A subject in ${batch.batch_name || batchId} did not include a folder ID.`);
     }
 
+    const existingItems = existing?.subjects?.[subjectId]?.items || null;
     const collectedItems = [];
     const visitedFolders = new Set();
 
@@ -233,13 +234,18 @@ export async function inspectNextToppersBatch(batch, signal, workerClient = crea
         let resolvedPdf = '';
 
         if (type === 'pdf') {
-          try {
-            resolvedPdf = await resolvePdfUrl(fetchFromWorkers, item, courseId);
-          } catch (error) {
-            if (signal?.aborted) throw error;
-            pdfResolutionFailures++;
-            if (pdfResolutionErrors.length < 3) {
-              pdfResolutionErrors.push(`${item.title || getItemId(item)}: ${error.message}`);
+          const existingPdfUrl = existingItems?.[getItemId(item)]?.url;
+          if (isDirectPdfUrl(existingPdfUrl)) {
+            resolvedPdf = existingPdfUrl;
+          } else {
+            try {
+              resolvedPdf = await resolvePdfUrl(fetchFromWorkers, item, courseId);
+            } catch (error) {
+              if (signal?.aborted) throw error;
+              pdfResolutionFailures++;
+              if (pdfResolutionErrors.length < 3) {
+                pdfResolutionErrors.push(`${item.title || getItemId(item)}: ${error.message}`);
+              }
             }
           }
         }
@@ -402,7 +408,7 @@ async function writeBatchToFirebase(document, signal) {
 export async function syncNextToppersBatch(batch, mode, signal, workerClient = createWorkerClient(signal)) {
   const batchId = String(batch.batch_id);
   const existing = mode === 'smart' ? await readFirebaseBatch(batchId, signal) : null;
-  const inspected = await inspectNextToppersBatch(batch, signal, workerClient);
+  const inspected = await inspectNextToppersBatch(batch, signal, workerClient, existing);
   const changed = mode === 'full' || !sameContent(existing, inspected.document);
 
   if (changed) {

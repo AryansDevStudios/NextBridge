@@ -1189,7 +1189,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
       }
     }
     // ── YouTube Detection: bare 11-char video ID or full YouTube URL → open natively ──
-    const rawUrl = item.url || '';
+    const rawUrl = item.url || item.video_url || '';
     const ytBareId = rawUrl.length === 11 && /^[a-zA-Z0-9_-]{11}$/.test(rawUrl) ? rawUrl : null;
     const ytFullMatch = rawUrl.match(/(?:v=|youtu\.be\/|\/vi\/|\/v\/)([a-zA-Z0-9_-]{11})/);
     const ytId = ytBareId || (ytFullMatch ? ytFullMatch[1] : null);
@@ -3209,7 +3209,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
               }
 
               // File / Video Item
-              const itemRawUrl = item.url || '';
+              const itemRawUrl = item.url || item.video_url || '';
               const itemYtBareId = itemRawUrl.length === 11 && /^[a-zA-Z0-9_-]{11}$/.test(itemRawUrl) ? itemRawUrl : null;
               const itemYtMatch = itemRawUrl.match(/(?:v=|youtu\.be\/|\/vi\/|\/v\/)([a-zA-Z0-9_-]{11})/);
               const itemYtId = itemYtBareId || (itemYtMatch ? itemYtMatch[1] : null);
@@ -3246,13 +3246,13 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                           {formatDate(item.created_at)}
                         </span>
                       )}
-                      {(item.isLive || Number(item.liveStatus) === 1) && (
+                      {(item.isLive || (item.liveStatus != null && item.liveStatus !== '' && Number(item.liveStatus) === 1)) && (
                         <span className="yt-meta-live-pill">
                           <span className="yt-live-dot" />
                           LIVE
                         </span>
                       )}
-                      {Number(item.liveStatus) === 0 && (
+                      {item.liveStatus != null && item.liveStatus !== '' && Number(item.liveStatus) === 0 && !item.url && !item.video_url && !item.hlsUrl && !item.hls_url && !(Number(item.duration) > 0) && (
                         <span style={{ fontSize: '0.7rem', fontWeight: 800, background: 'rgba(245, 158, 11, 0.16)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)', padding: '2px 7px', borderRadius: 999 }}>
                           UPCOMING
                         </span>
