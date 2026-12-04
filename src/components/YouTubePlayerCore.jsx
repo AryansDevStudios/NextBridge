@@ -28,7 +28,8 @@ import {
   SkipBack,
   SkipForward,
   Download,
-  RefreshCw
+  RefreshCw,
+  PictureInPicture2
 } from 'lucide-react';
 import {
   formatSeekTime,
@@ -236,6 +237,8 @@ export default function YouTubePlayerCore({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isTheaterMode, setIsTheaterMode] = useState(false);
   const [isScreenLocked, setIsScreenLocked] = useState(false);
+  const [isPipSupported, setIsPipSupported] = useState(false);
+  const [isInPipMode, setIsInPipMode] = useState(false);
   const [showUnlockPill, setShowUnlockPill] = useState(false);
   const unlockPillTimer = useRef(null);
 
@@ -1111,6 +1114,9 @@ export default function YouTubePlayerCore({
       releaseLock();
       if (storageKey) localStorage.removeItem(storageKey);
       flushWatchTime();
+      if (Capacitor.isNativePlatform()) {
+        ImmersiveMode.setVideoPlaying({ playing: false }).catch(() => {});
+      }
     };
 
     video.addEventListener('timeupdate', onTimeUpdate);
@@ -1404,6 +1410,95 @@ export default function YouTubePlayerCore({
     return () => document.removeEventListener('fullscreenchange', handleFsChange);
   }, []);
 
+  // Picture-in-Picture support detection & native/browser sync
+  useEffect(() => {
+    if (Capacitor.isNativePlatform()) {
+      let disposed = false;
+      ImmersiveMode.isPipSupported()
+        .then((res) => {
+          if (!disposed) setIsPipSupported(Boolean(res?.supported));
+        })
+        .catch(() => {
+          if (!disposed) setIsPipSupported(false);
+        });
+
+      const onNativePipChange = (e) => {
+        const pipActive = Boolean(e?.detail?.isPip);
+        setIsInPipMode(pipActive);
+        if (pipActive) setShowSettings(false);
+      };
+      window.addEventListener('app:pip-mode-change', onNativePipChange);
+      return () => {
+        disposed = true;
+        window.removeEventListener('app:pip-mode-change', onNativePipChange);
+      };
+    }
+
+    const video = videoRef.current;
+    const supported = Boolean(
+      (document.pictureInPictureEnabled && typeof video?.requestPictureInPicture === 'function') ||
+      (typeof video?.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture'))
+    );
+    setIsPipSupported(supported);
+    if (!video) return undefined;
+
+    const onEnterPip = () => setIsInPipMode(true);
+    const onLeavePip = () => setIsInPipMode(false);
+    const onWebkitPip = () => {
+      if (typeof video.webkitPresentationMode === 'string') {
+        setIsInPipMode(video.webkitPresentationMode === 'picture-in-picture');
+      }
+    };
+
+    video.addEventListener('enterpictureinpicture', onEnterPip);
+    video.addEventListener('leavepictureinpicture', onLeavePip);
+    video.addEventListener('webkitpresentationmodechanged', onWebkitPip);
+    return () => {
+      video.removeEventListener('enterpictureinpicture', onEnterPip);
+      video.removeEventListener('leavepictureinpicture', onLeavePip);
+      video.removeEventListener('webkitpresentationmodechanged', onWebkitPip);
+      if (document.pictureInPictureElement === video) {
+        document.exitPictureInPicture().catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isAudioOnly) return;
+    if (Capacitor.isNativePlatform()) {
+      ImmersiveMode.setVideoPlaying({ playing: false }).catch(() => {});
+    } else if (document.pictureInPictureElement && document.pictureInPictureElement === videoRef.current) {
+      document.exitPictureInPicture().catch(() => {});
+    }
+  }, [isAudioOnly]);
+
+  const handleTogglePip = useCallback(async () => {
+    const video = videoRef.current;
+    if (!video || isAudioOnly) return;
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        setShowSettings(false);
+        await ImmersiveMode.setVideoPlaying({ playing: !video.paused }).catch(() => {});
+        await ImmersiveMode.enterPip();
+      } catch (_) {}
+      return;
+    }
+
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture();
+      } else if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture === 'function') {
+        if (video.readyState < 1) return;
+        video.disablePictureInPicture = false;
+        await video.requestPictureInPicture();
+      } else if (typeof video.webkitSetPresentationMode === 'function') {
+        const nextMode = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+        video.webkitSetPresentationMode(nextMode);
+      }
+    } catch (_) {}
+  }, [isAudioOnly]);
+
   // ──────────────────────────────────────────────────────────────────────────
   // 8. Desktop Keyboard Shortcuts
   // ──────────────────────────────────────────────────────────────────────────
@@ -1489,6 +1584,11 @@ export default function YouTubePlayerCore({
           e.preventDefault();
           setIsTheaterMode((prev) => !prev);
           break;
+        case 'i':
+        case 'I':
+          e.preventDefault();
+          handleTogglePip();
+          break;
         case '<':
           e.preventDefault();
           applySpeed(Math.max(0.25, Math.round((playbackSpeedRef.current - 0.25) * 100) / 100));
@@ -1513,7 +1613,7 @@ export default function YouTubePlayerCore({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [showControls, applySpeed, seekByDelta]);
+  }, [showControls, applySpeed, seekByDelta, handleTogglePip]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 9. Precision Scrubber & Live Edge Sync
@@ -1670,11 +1770,12 @@ export default function YouTubePlayerCore({
   }
 
   const isFullscreenPanelOpen = isFullscreen && Boolean(activePanel);
+  const isNativePipActive = isInPipMode && Capacitor.isNativePlatform();
 
   return (
     <div
       ref={playerShellRef}
-      className={`yt-player-shell ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
+      className={`yt-player-shell ${isTheaterMode ? 'theater' : ''} ${isFullscreen ? 'fullscreen' : ''} ${isNativePipActive ? 'pip-active' : ''} ${!isControlsVisible ? 'controls-hidden' : ''}`}
       onMouseMove={showControls}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUpOrCancel}
@@ -2038,6 +2139,22 @@ export default function YouTubePlayerCore({
                   style={{ color: activePanel === 'download' ? '#38bdf8' : '#fff' }}
                 >
                   <Download size={18} />
+                </button>
+              )}
+
+              {/* Picture-in-Picture Toggle (Android Native & Desktop Browsers) */}
+              {isPipSupported && !isAudioOnly && (
+                <button
+                  type="button"
+                  className="yt-icon-btn yt-pip-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleTogglePip();
+                  }}
+                  title={isInPipMode ? 'Exit Picture-in-Picture (i)' : 'Picture-in-Picture (i)'}
+                  style={{ color: isInPipMode ? 'var(--accent, #f59e0b)' : '#fff' }}
+                >
+                  <PictureInPicture2 size={18} />
                 </button>
               )}
 

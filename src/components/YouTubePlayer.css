@@ -42,6 +42,35 @@
   border-radius: 0 !important;
 }
 
+.yt-player-shell.pip-active {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-height: 100dvh !important;
+  aspect-ratio: unset !important;
+  z-index: 2147483647 !important;
+  border-radius: 0 !important;
+  background: #000 !important;
+}
+
+.yt-player-shell.pip-active .yt-media-surface {
+  width: 100% !important;
+  height: 100% !important;
+}
+
+.yt-player-shell.pip-active .yt-gesture-plane,
+.yt-player-shell.pip-active .yt-scrim-overlay,
+.yt-player-shell.pip-active .yt-fullscreen-side-panel,
+.yt-player-shell.pip-active .yt-bottom-sheet-backdrop,
+.yt-player-shell.pip-active .yt-stats-hud,
+.yt-player-shell.pip-active .yt-speed-hud-pill,
+.yt-player-shell.pip-active .yt-unlock-pill,
+.yt-player-shell.pip-active .yt-seek-ripple {
+  display: none !important;
+}
+
 /* ── Base Media Layer ── */
 .yt-media-surface {
   position: relative;
