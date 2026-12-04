@@ -34,6 +34,16 @@ async function buildAndConsolidate() {
   const adminDeployPath = path.join(DEPLOY_DIR, 'admin');
   await fs.copy(path.join(ADMIN_APP_DIR, 'dist'), adminDeployPath);
 
+  // Keep the public catalogs in sync with the catalogs bundled into each app.
+  await fs.copyFile(
+    path.join(STUDENT_APP_DIR, 'src', 'assets', 'batch_list.json'),
+    path.join(DEPLOY_DIR, 'batch_list.json')
+  );
+  await fs.copyFile(
+    path.join(ADMIN_APP_DIR, 'src', 'assets', 'batch_list.json'),
+    path.join(adminDeployPath, 'batch_list.json')
+  );
+
   // C. Student App -> /buildcode (for OTA)
   const buildcodePath = path.join(DEPLOY_DIR, 'buildcode');
   await fs.ensureDir(buildcodePath);
