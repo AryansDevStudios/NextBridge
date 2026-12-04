@@ -177,6 +177,7 @@ export default function AdminNtHubPanel() {
     let pdfs = 0;
     let updates = 0;
     let failedBatches = 0;
+    let alreadyRunning = false;
 
     for (let i = 0; i < targetBatches.length; i++) {
       if (signal.aborted) break;
@@ -224,29 +225,39 @@ export default function AdminNtHubPanel() {
             return null;
           });
 
-          if (res?.ok) {
-            let data;
+          let data;
+          let responseText = '';
+          if (res) {
             try {
-              data = await res.json();
+              responseText = await res.text();
+              data = responseText ? JSON.parse(responseText) : null;
             } catch {
               data = null;
             }
+          }
 
-            if (!data || typeof data !== 'object') {
-              failedBatches++;
-              addLog('error', `Ingestion failed for ${b.batch_name}: sync service returned an invalid response.`);
-            } else if (data.success === false || data.error) {
-              failedBatches++;
-              addLog('error', `Ingestion failed for ${b.batch_name}: ${data.error || data.message || 'sync service reported failure'}.`);
-            } else {
-              updates++;
-              videos += b.video_count || 0;
-              pdfs += b.pdf_count || 0;
-              addLog('success', `💾 Ingested ${b.batch_name}: ${data.message || 'Updated in database'}`);
-            }
-          } else {
+          const responseMessage = data?.error || data?.message || responseText.trim();
+          if (/a sync process is already running/i.test(responseMessage)) {
+            alreadyRunning = true;
+            addLog('warn', 'An ingestion process is already running on the sync service. Stopped submitting batches; wait for it to finish before retrying.');
+            break;
+          } else if (!res?.ok) {
             failedBatches++;
-            addLog('error', `Ingestion failed for ${b.batch_name}: ${res ? `HTTP ${res.status}` : 'sync service unavailable'}.`);
+            addLog(
+              'error',
+              `Ingestion failed for ${b.batch_name}: ${res ? responseMessage || `HTTP ${res.status}` : 'sync service unavailable'}.`
+            );
+          } else if (!data || typeof data !== 'object') {
+            failedBatches++;
+            addLog('error', `Ingestion failed for ${b.batch_name}: sync service returned an invalid response.`);
+          } else if (data.success === false || data.error) {
+            failedBatches++;
+            addLog('error', `Ingestion failed for ${b.batch_name}: ${responseMessage || 'sync service reported failure'}.`);
+          } else {
+            updates++;
+            videos += b.video_count || 0;
+            pdfs += b.pdf_count || 0;
+            addLog('success', `💾 Ingested ${b.batch_name}: ${data.message || 'Updated in database'}`);
           }
         }
       } catch (err) {
@@ -263,7 +274,7 @@ export default function AdminNtHubPanel() {
       await new Promise(r => setTimeout(r, 120));
     }
 
-    return { scanned, totalItems, videos, pdfs, updates, failedBatches };
+    return { scanned, totalItems, videos, pdfs, updates, failedBatches, alreadyRunning };
   }
 
   // Start Sync Routine
@@ -289,11 +300,15 @@ export default function AdminNtHubPanel() {
       const elapsedSec = ((Date.now() - startTime) / 1000).toFixed(1);
 
       if (!signal.aborted) {
-        const cycleStatus = stats.failedBatches ? 'partial' : 'success';
-        addLog(
-          stats.failedBatches ? 'warn' : 'success',
-          `🎉 INGESTION CYCLE ${stats.failedBatches ? 'PARTIAL' : 'COMPLETE'} in ${elapsedSec}s! Processed: ${stats.scanned} batches, ${stats.videos} videos, ${stats.pdfs} PDFs, ${stats.failedBatches} failures.`
-        );
+        const cycleStatus = stats.alreadyRunning ? 'blocked' : stats.failedBatches ? 'partial' : 'success';
+        if (stats.alreadyRunning) {
+          addLog('warn', `🛑 INGESTION BLOCKED in ${elapsedSec}s: the sync service already has an active process. No remaining batches were submitted.`);
+        } else {
+          addLog(
+            stats.failedBatches ? 'warn' : 'success',
+            `🎉 INGESTION CYCLE ${stats.failedBatches ? 'PARTIAL' : 'COMPLETE'} in ${elapsedSec}s! Processed: ${stats.scanned} batches, ${stats.videos} videos, ${stats.pdfs} PDFs, ${stats.failedBatches} failures.`
+          );
+        }
         
         // Log to Firebase RTDB Audit History
         const auditRecord = {
@@ -301,7 +316,8 @@ export default function AdminNtHubPanel() {
           durationSeconds: parseFloat(elapsedSec),
           mode,
           scope,
-          batchesProcessed: stats.scanned,
+          batchesProcessed: stats.alreadyRunning ? 0 : stats.scanned,
+          batchesAttempted: stats.scanned,
           totalVideos: stats.videos,
           totalPdfs: stats.pdfs,
           dbUpdates: stats.updates,
@@ -718,7 +734,7 @@ export default function AdminNtHubPanel() {
                       <span className={`text-[10px] px-1.5 py-0.2 rounded ${
                         log.status === 'success'
                           ? 'bg-emerald-500/15 text-emerald-400'
-                          : log.status === 'partial'
+                          : log.status === 'partial' || log.status === 'blocked'
                             ? 'bg-amber-500/15 text-amber-400'
                             : log.status === 'failed'
                               ? 'bg-rose-500/15 text-rose-400'
@@ -729,7 +745,7 @@ export default function AdminNtHubPanel() {
                       <span className={`text-[10px] uppercase px-1.5 py-0.2 rounded ${
                         log.status === 'success'
                           ? 'bg-emerald-500/15 text-emerald-400'
-                          : log.status === 'partial'
+                          : log.status === 'partial' || log.status === 'blocked'
                             ? 'bg-amber-500/15 text-amber-400'
                             : log.status === 'failed'
                               ? 'bg-rose-500/15 text-rose-400'
@@ -744,7 +760,7 @@ export default function AdminNtHubPanel() {
                   </div>
 
                   <div className="text-right">
-                    <span className={log.status === 'partial' || log.status === 'failed' ? 'text-amber-400 font-medium' : 'text-emerald-400 font-medium'}>
+                    <span className={log.status === 'partial' || log.status === 'failed' || log.status === 'blocked' ? 'text-amber-400 font-medium' : 'text-emerald-400 font-medium'}>
                       +{log.dbUpdates || 0} DB Commits
                     </span>
                     <p className="text-[11px] text-[#a1a1aa]">
