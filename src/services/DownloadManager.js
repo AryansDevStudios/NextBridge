@@ -4,11 +4,11 @@ import { pwApiService, toProxiedPdfUrl, getNetlifyFallbackPdfUrl } from './PwApi
 import { ntApiService } from './NtApiService';
 import {
   base64ToUint8Array,
-  createTsToMp4Remuxer,
   getDescriptiveVideoFileName,
+  isMpegTsBuffer,
   parseLocalHlsPlaylist,
   uint8ArrayToBase64
-} from '../utils/tsToMp4Remuxer';
+} from '../utils/videoExportHelpers';
 
 const DownloadService = registerPlugin('DownloadService');
 
@@ -1087,8 +1087,8 @@ class DownloadManagerService {
     return base64ToUint8Array(fileRes.data);
   }
 
-  _createNativeChunkedMp4Sink(fileName) {
-    const STAGE_LIMIT = 512 * 1024;
+  _createNativeChunkedVideoSink(fileName) {
+    const STAGE_LIMIT = 1024 * 1024;
     let stagedChunks = [];
     let stagedBytes = 0;
     let initialized = false;
@@ -1169,7 +1169,7 @@ class DownloadManagerService {
     };
   }
 
-  async _createWebMp4Sink(fileName, fileHandle) {
+  async _createWebVideoSink(fileName, fileHandle, mimeType = 'video/mp2t') {
     if (fileHandle) {
       const writable = await fileHandle.createWritable();
       return {
@@ -1198,7 +1198,7 @@ class DownloadManagerService {
         }
       },
       async finalize() {
-        const blob = new Blob(parts, { type: 'video/mp4' });
+        const blob = new Blob(parts, { type: mimeType });
         parts.length = 0;
         const blobUrl = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -1220,11 +1220,11 @@ class DownloadManagerService {
     const strId = String(item?.id || '');
     if (!strId) throw new Error('Invalid video item.');
     if (this.activeVideoExports.has(strId)) {
-      throw new Error('MP4 export is already in progress for this video.');
+      throw new Error('Video export is already in progress for this lecture.');
     }
 
     const metaItem = { ...(this.getDownloadedItem(strId) || {}), ...item };
-    const fileName = getDescriptiveVideoFileName(metaItem);
+    let fileName = getDescriptiveVideoFileName(metaItem, 'ts');
 
     // Must prompt File System Access picker immediately inside user-gesture context on Chromium desktop.
     let fileHandle = null;
@@ -1232,7 +1232,7 @@ class DownloadManagerService {
       try {
         fileHandle = await window.showSaveFilePicker({
           suggestedName: fileName,
-          types: [{ description: 'MP4 Video', accept: { 'video/mp4': ['.mp4'] } }]
+          types: [{ description: 'MPEG-TS Video', accept: { 'video/mp2t': ['.ts'] } }]
         });
       } catch (err) {
         if (err && err.name === 'AbortError') {
@@ -1249,7 +1249,7 @@ class DownloadManagerService {
       if (typeof options.onProgress === 'function') {
         options.onProgress(state);
       }
-      if (completed === total || completed === 0 || completed % 3 === 0 || percent === 100) {
+      if (completed === total || completed === 0 || completed % 5 === 0 || percent === 100) {
         this.notify();
       }
     };
@@ -1257,9 +1257,7 @@ class DownloadManagerService {
     this.acquireWakeLock();
     emitProgress(0, 1);
 
-    const sink = Capacitor.isNativePlatform()
-      ? this._createNativeChunkedMp4Sink(fileName)
-      : await this._createWebMp4Sink(fileName, fileHandle);
+    let sink = null;
 
     try {
       const playlistText = await this._readLocalHlsPlaylist(strId);
@@ -1271,6 +1269,12 @@ class DownloadManagerService {
             directory: Directory.Data
           });
           if (directMp4?.data) {
+            if (!fileHandle) {
+              fileName = getDescriptiveVideoFileName(metaItem, 'mp4');
+            }
+            sink = Capacitor.isNativePlatform()
+              ? this._createNativeChunkedVideoSink(fileName)
+              : await this._createWebVideoSink(fileName, fileHandle, 'video/mp4');
             await sink.writeChunk(base64ToUint8Array(directMp4.data));
             emitProgress(1, 1);
             const destInfo = await sink.finalize();
@@ -1280,8 +1284,11 @@ class DownloadManagerService {
         throw new Error('Offline video files could not be found on this device.');
       }
 
-      const { segments, totalDurationSec } = parseLocalHlsPlaylist(playlistText);
-      const effectiveDuration = totalDurationSec || Number(metaItem.duration) || 0;
+      sink = Capacitor.isNativePlatform()
+        ? this._createNativeChunkedVideoSink(fileName)
+        : await this._createWebVideoSink(fileName, fileHandle, 'video/mp2t');
+
+      const { segments } = parseLocalHlsPlaylist(playlistText);
 
       let nativeBaseUrl = '';
       if (Capacitor.isNativePlatform()) {
@@ -1296,35 +1303,29 @@ class DownloadManagerService {
         } catch (e) {}
       }
 
-      const remuxer = createTsToMp4Remuxer({
-        durationSec: effectiveDuration,
-        onChunk: (chunk) => sink.writeChunk(chunk)
-      });
-
-      let elapsedSec = 0;
+      let totalBytesOut = 0;
       const totalSegments = segments.length;
       emitProgress(0, totalSegments);
 
       for (let i = 0; i < totalSegments; i++) {
         const seg = segments[i];
         const segBytes = await this._readLocalSegmentBytes(strId, seg.fileName, nativeBaseUrl);
-        await remuxer.pushSegment(segBytes, {
-          discontinuityBefore: seg.discontinuityBefore,
-          elapsedSec
-        });
-        elapsedSec += seg.durationSec || 0;
+        if (i === 0 && !isMpegTsBuffer(segBytes)) {
+          throw new Error('Downloaded segment is not valid MPEG-TS data.');
+        }
+        await sink.writeChunk(segBytes);
+        totalBytesOut += segBytes.byteLength;
         emitProgress(i + 1, totalSegments);
       }
 
-      const result = await remuxer.finish();
-      if (!result.wroteInit || result.totalBytesOut === 0) {
-        throw new Error('Remuxer produced an empty MP4 stream.');
+      if (totalBytesOut === 0) {
+        throw new Error('Offline video stream is empty.');
       }
 
       const destInfo = await sink.finalize();
-      return { success: true, fileName, ...destInfo };
+      return { success: true, fileName, totalBytes: totalBytesOut, ...destInfo };
     } catch (err) {
-      await sink.abort();
+      if (sink) await sink.abort();
       throw err;
     } finally {
       this.activeVideoExports.delete(strId);

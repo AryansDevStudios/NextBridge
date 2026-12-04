@@ -41,15 +41,15 @@ export default function RightSidePanel({
   const [analysisProgress, setAnalysisProgress] = useState({ completed: 0, total: 0 });
   const [errorMsg, setErrorMsg] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState(false);
-  const [mp4SaveResult, setMp4SaveResult] = useState(null);
-  const [mp4SaveError, setMp4SaveError] = useState('');
+  const [videoSaveResult, setVideoSaveResult] = useState(null);
+  const [videoSaveError, setVideoSaveError] = useState('');
 
   const allowDeviceExport = user?.allowedSections?.pdfExportShare ?? user?.pdfExportShare ?? true;
-  const activeMp4Export = (mgrState.exports || []).find((e) => String(e.id) === String(item?.id)) || null;
+  const activeVideoExport = (mgrState.exports || []).find((e) => String(e.id) === String(item?.id)) || null;
 
   useEffect(() => {
-    setMp4SaveResult(null);
-    setMp4SaveError('');
+    setVideoSaveResult(null);
+    setVideoSaveError('');
   }, [item?.id]);
 
   // Subscribe to download manager
@@ -76,20 +76,20 @@ export default function RightSidePanel({
     checkDisk();
   }, [item?.id, mgrState]);
 
-  const handleSaveMp4ToDevice = async () => {
-    if (!allowDeviceExport || !item?.id || activeMp4Export) return;
-    setMp4SaveError('');
-    setMp4SaveResult(null);
+  const handleSaveVideoToDevice = async () => {
+    if (!allowDeviceExport || !item?.id || activeVideoExport) return;
+    setVideoSaveError('');
+    setVideoSaveResult(null);
     try {
       const res = await downloadManager.saveVideoToDevice(item);
       if (res?.cancelled) return;
       const message =
         res?.method === 'filesystem' && res?.location
-          ? `Saved MP4 to ${res.location}`
-          : `Saved ${res?.fileName || 'video.mp4'} to device!`;
-      setMp4SaveResult({ message, location: res?.location || '' });
+          ? `Saved video to ${res.location}`
+          : `Saved ${res?.fileName || 'lecture.ts'} to device!`;
+      setVideoSaveResult({ message, location: res?.location || '' });
     } catch (err) {
-      setMp4SaveError(err?.message || 'Failed to save video as MP4');
+      setVideoSaveError(err?.message || 'Failed to save video to device');
     }
   };
 
@@ -315,58 +315,58 @@ export default function RightSidePanel({
                 {allowDeviceExport && item?.type !== 'pdf' && (
                   <div style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: 8, marginTop: 4 }}>
                     <button
-                      onClick={handleSaveMp4ToDevice}
-                      disabled={!!activeMp4Export}
+                      onClick={handleSaveVideoToDevice}
+                      disabled={!!activeVideoExport}
                       style={{
                         width: '100%',
-                        background: activeMp4Export
+                        background: activeVideoExport
                           ? 'rgba(56, 189, 248, 0.14)'
                           : 'linear-gradient(135deg, rgba(16, 185, 129, 0.22) 0%, rgba(5, 150, 105, 0.28) 100%)',
-                        border: activeMp4Export
+                        border: activeVideoExport
                           ? '1px solid rgba(56, 189, 248, 0.35)'
                           : '1px solid rgba(16, 185, 129, 0.45)',
-                        color: activeMp4Export ? '#38bdf8' : '#34d399',
+                        color: activeVideoExport ? '#38bdf8' : '#34d399',
                         padding: '9px 14px',
                         borderRadius: 8,
                         fontSize: '0.82rem',
                         fontWeight: 700,
-                        cursor: activeMp4Export ? 'default' : 'pointer',
+                        cursor: activeVideoExport ? 'default' : 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         gap: 7
                       }}
                     >
-                      {activeMp4Export ? (
+                      {activeVideoExport ? (
                         <>
                           <Loader2 size={14} className="spin-icon" />
-                          <span>Saving MP4... {activeMp4Export.percent}%</span>
+                          <span>Saving Video... {activeVideoExport.percent}%</span>
                         </>
                       ) : (
                         <>
                           <Download size={14} />
-                          <span>Save Video as MP4</span>
+                          <span>Save Video to Device (.ts)</span>
                         </>
                       )}
                     </button>
 
-                    {activeMp4Export && (
+                    {activeVideoExport && (
                       <div style={{ width: '100%' }}>
                         <div style={{ width: '100%', height: 4, background: 'rgba(255, 255, 255, 0.1)', borderRadius: 2, overflow: 'hidden' }}>
                           <div style={{
-                            width: `${activeMp4Export.percent}%`,
+                            width: `${activeVideoExport.percent}%`,
                             height: '100%',
                             background: '#38bdf8',
                             transition: 'width 0.15s ease'
                           }} />
                         </div>
                         <span style={{ fontSize: '0.7rem', color: '#9ca3af', marginTop: 3, display: 'inline-block' }}>
-                          Packaging segments losslessly ({activeMp4Export.completed}/{activeMp4Export.total})
+                          Saving segments ({activeVideoExport.completed}/{activeVideoExport.total})
                         </span>
                       </div>
                     )}
 
-                    {mp4SaveResult && (
+                    {videoSaveResult && (
                       <div style={{
                         fontSize: '0.74rem',
                         color: '#4ade80',
@@ -376,11 +376,11 @@ export default function RightSidePanel({
                         padding: '6px 8px',
                         wordBreak: 'break-word'
                       }}>
-                        {mp4SaveResult.message}
+                        {videoSaveResult.message}
                       </div>
                     )}
 
-                    {mp4SaveError && (
+                    {videoSaveError && (
                       <div style={{
                         fontSize: '0.74rem',
                         color: '#f87171',
@@ -390,7 +390,7 @@ export default function RightSidePanel({
                         padding: '6px 8px',
                         wordBreak: 'break-word'
                       }}>
-                        {mp4SaveError}
+                        {videoSaveError}
                       </div>
                     )}
                   </div>
@@ -681,7 +681,7 @@ export default function RightSidePanel({
                 </button>
                 {allowDeviceExport && (
                   <p style={{ margin: '2px 0 0 0', fontSize: '0.72rem', color: '#9ca3af', textAlign: 'center', lineHeight: 1.4 }}>
-                    Once downloaded, you can save this lecture as an MP4 file directly to your device.
+                    Once downloaded, you can save this lecture as a .ts video file directly to your device.
                   </p>
                 )}
               </div>
