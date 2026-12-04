@@ -1330,12 +1330,12 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
               />
             )}
 
-            <div className="yt-info-section" style={{ padding: '16px 4px' }}>
-              <h1 className="yt-title" style={{ fontSize: '1.25rem', marginBottom: 6 }}>
+            <div className="yt-info-section">
+              <h1 className="yt-title">
                 {item.title}
               </h1>
 
-              <div className="yt-meta" style={{ marginBottom: 14 }}>
+              <div className="yt-meta">
                 {(resolvedVideoItem?.isLive || (resolvedVideoItem?.liveStatus != null && resolvedVideoItem?.liveStatus !== '' && Number(resolvedVideoItem?.liveStatus) === 1)) && (
                   <span className="yt-meta-live-pill">
                     <span className="yt-live-dot" />

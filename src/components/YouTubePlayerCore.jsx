@@ -1802,20 +1802,6 @@ export default function YouTubePlayerCore({
               <ArrowLeft size={20} />
             </button>
             <span className="yt-top-title">{item.title}</span>
-            {isLiveStream && (
-              <button
-                type="button"
-                className={`yt-live-badge ${isAtLiveEdge ? 'at-edge' : 'behind'}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleGoLive();
-                }}
-                title={isAtLiveEdge ? 'Live broadcast' : 'Click to jump to live edge'}
-              >
-                <span className="yt-live-dot" />
-                <span>{isAtLiveEdge ? 'LIVE' : 'BEHIND LIVE'}</span>
-              </button>
-            )}
             {isOfflineStream && (
               <span className="yt-badge-offline" title="Streaming from offline device storage. Zero bandwidth used!">
                 <Zap size={11} /> Offline Storage
@@ -2057,7 +2043,7 @@ export default function YouTubePlayerCore({
 
               {/* Theater Mode Toggle (Desktop only) */}
               <button
-                className="yt-icon-btn"
+                className="yt-icon-btn yt-theater-btn"
                 onClick={() => setIsTheaterMode((prev) => !prev)}
                 title="Theater Mode (t)"
                 style={{ color: isTheaterMode ? 'var(--accent, #f59e0b)' : '#fff' }}

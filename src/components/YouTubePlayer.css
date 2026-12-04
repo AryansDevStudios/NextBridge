@@ -501,6 +501,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   width: 100%;
 }
 
@@ -508,6 +509,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 /* Timestamp Toggle Pill */
@@ -518,6 +520,9 @@
   font-size: 0.82rem;
   font-weight: 600;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   padding: 4px 6px;
   border-radius: 6px;
@@ -581,6 +586,7 @@
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 /* ── Layer 5: Modal & Drawer Layer ── */
@@ -1133,6 +1139,7 @@
   border: 1px solid rgba(239, 68, 68, 0.45);
   background: rgba(220, 38, 38, 0.88);
   color: #fff;
+  white-space: nowrap;
   cursor: pointer;
   flex-shrink: 0;
   transition: transform 0.15s ease, background 0.15s ease, opacity 0.15s ease;
@@ -1177,5 +1184,177 @@
   50% {
     opacity: 0.45;
     transform: scale(0.75);
+  }
+}
+
+/* ── Lecture Header & Mobile Vertical Compact Layout ── */
+.yt-desktop-page .yt-info-section {
+  padding: 16px 4px;
+}
+
+.yt-desktop-page .yt-title {
+  font-size: 1.25rem;
+  margin-bottom: 6px;
+}
+
+.yt-desktop-page .yt-meta {
+  margin-bottom: 14px;
+}
+
+@media (max-width: 1023px) {
+  .yt-desktop-page .yt-info-section {
+    padding: 10px 12px 2px;
+  }
+
+  .yt-desktop-page .yt-title {
+    font-size: 1.02rem;
+    margin-bottom: 4px;
+  }
+
+  .yt-desktop-page .yt-meta {
+    margin-bottom: 8px;
+    gap: 10px;
+    font-size: 0.82rem;
+  }
+
+  .yt-desktop-page .yt-action-carousel {
+    padding: 4px 0 10px;
+    gap: 6px;
+  }
+
+  .yt-desktop-page .yt-action-pill {
+    font-size: 0.78rem;
+    padding: 6px 11px;
+  }
+}
+
+@media (max-width: 767px) {
+  .yt-theater-btn,
+  .yt-volume-slider-wrap {
+    display: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .yt-top-bar {
+    padding: max(6px, env(safe-area-inset-top, 6px)) max(8px, env(safe-area-inset-right, 8px)) 4px max(8px, env(safe-area-inset-left, 8px));
+    gap: 4px;
+  }
+
+  .yt-top-left {
+    gap: 4px;
+  }
+
+  .yt-top-right {
+    gap: 2px;
+  }
+
+  .yt-top-title {
+    font-size: 0.8rem;
+    line-height: 1.2;
+  }
+
+  .yt-icon-btn {
+    padding: 5px;
+  }
+
+  .yt-icon-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .yt-center-cluster {
+    gap: 20px;
+  }
+
+  .yt-big-play-btn {
+    width: 44px;
+    height: 44px;
+    border-width: 1.5px;
+  }
+
+  .yt-big-play-btn svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .yt-center-skip-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .yt-center-skip-btn svg {
+    width: 15px;
+    height: 15px;
+  }
+
+  .yt-bottom-bar {
+    padding: 0 max(8px, env(safe-area-inset-right, 8px)) max(4px, env(safe-area-inset-bottom, 4px)) max(8px, env(safe-area-inset-left, 8px));
+    gap: 2px;
+  }
+
+  .yt-scrubber-container {
+    height: 16px;
+  }
+
+  .yt-scrubber-thumb {
+    width: 11px;
+    height: 11px;
+  }
+
+  .yt-bottom-row {
+    gap: 4px;
+  }
+
+  .yt-bottom-left {
+    gap: 4px;
+  }
+
+  .yt-bottom-right {
+    gap: 2px;
+  }
+
+  .yt-timestamp-btn {
+    font-size: 0.7rem;
+    padding: 2px 3px;
+    letter-spacing: 0.1px;
+  }
+
+  .yt-live-badge,
+  .yt-live-sync-btn {
+    font-size: 0.65rem;
+    padding: 2px 7px;
+    gap: 4px;
+    letter-spacing: 0.2px;
+  }
+
+  .yt-live-dot {
+    width: 5px;
+    height: 5px;
+  }
+}
+
+@media (max-width: 375px) {
+  .yt-icon-btn {
+    padding: 4px;
+  }
+
+  .yt-bottom-left {
+    gap: 2px;
+  }
+
+  .yt-bottom-right {
+    gap: 1px;
+  }
+
+  .yt-timestamp-btn {
+    font-size: 0.66rem;
+    padding: 2px;
+  }
+
+  .yt-live-badge,
+  .yt-live-sync-btn {
+    font-size: 0.62rem;
+    padding: 2px 6px;
   }
 }
