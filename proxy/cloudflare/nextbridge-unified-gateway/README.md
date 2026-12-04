@@ -30,7 +30,7 @@ A unified, high-performance Cloudflare Edge Worker (V8 isolates) that combines b
 
 | Category | Route | Purpose |
 |---|---|---|
-| **Health** | `GET /` or `GET /health` | Unified health & status inspection |
+| **Health** | `GET /`, `/health`, `/nt/health`, or `/pw/health` | Health status and release version (`version` JSON field and `X-NextBridge-Worker-Version` header) |
 | **NT Content** | `GET /nt/api/folder?courseId=&folderId=` | Native folders with EduVibe fallback |
 | **NT PDF** | `GET /nt/api/resolve-pdf?contentId=&courseId=` | EduVibe-first PDF resolution with native fallback |
 | **NT Proxy** | `GET /nt/api/proxy?url=` | Universal CORS proxy |

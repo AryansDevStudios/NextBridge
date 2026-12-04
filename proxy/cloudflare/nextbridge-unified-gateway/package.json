@@ -1,6 +1,6 @@
 {
   "name": "nextbridge-unified-gateway",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "type": "module",
   "description": "NextBridge Unified Cloudflare Edge Gateway for NextToppers & Physics Wallah",
   "main": "worker.js",

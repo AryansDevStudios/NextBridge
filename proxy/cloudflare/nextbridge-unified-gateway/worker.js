@@ -15,6 +15,8 @@
 
 // ─── SHARED CONFIGURATION & CORS ──────────────────────────────────────────────
 
+const WORKER_VERSION = '1.0.1';
+
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
@@ -30,6 +32,7 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
       ...CORS_HEADERS,
       'Content-Type': 'application/json',
       ...extraHeaders,
+      'X-NextBridge-Worker-Version': WORKER_VERSION,
     },
   });
 }
@@ -151,6 +154,7 @@ export default {
       if (pathname === '/' || pathname === '/health') {
         return jsonResponse({
           status: 'ok',
+          version: WORKER_VERSION,
           service: 'NextBridge Unified Edge Gateway',
           edgeLocation: request.cf?.colo || 'EDGE',
           country: request.cf?.country || 'GLOBAL',
@@ -255,6 +259,7 @@ async function routeNt(subPath, url, request, env, ctx) {
   if (subPath === '/' || subPath === '/health') {
     return jsonResponse({
       status: 'ok',
+      version: WORKER_VERSION,
       service: 'NextBridge NextToppers Module',
       region: request.cf?.colo || 'EDGE',
       upstream: NEXTTOPPERS_API,
@@ -291,6 +296,7 @@ async function routePw(subPath, url, request, env, ctx, prefix = '/pw') {
   if (subPath === '/' || subPath === '/health') {
     return jsonResponse({
       status: 'ok',
+      version: WORKER_VERSION,
       service: 'NextBridge Physics Wallah Module',
       region: request.cf?.colo || 'EDGE',
       upstream: LX_ORIGIN,

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import worker from '../worker.js';
 
 const originalFetch = globalThis.fetch;
+const WORKER_VERSION = '1.0.1';
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -36,6 +37,21 @@ function firestoreResponse() {
     },
   });
 }
+
+test('reports the release version on unified and module health routes', async () => {
+  for (const pathname of ['/', '/health', '/nt/health', '/pw/health']) {
+    const response = await worker.fetch(
+      new Request(`https://worker.test${pathname}`),
+      {},
+      {},
+    );
+    const body = await response.json();
+
+    assert.equal(response.status, 200);
+    assert.equal(body.version, WORKER_VERSION);
+    assert.equal(response.headers.get('x-nextbridge-worker-version'), WORKER_VERSION);
+  }
+});
 
 test('falls back to EduVibe when success uses a provider-specific response code', async () => {
   const requestedUrls = [];
