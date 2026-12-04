@@ -263,3 +263,100 @@ test('resolve-video falls back to EduVibe when native details lack a playable HL
   }
 });
 
+test('resolve-video appends ?start=/?end= for MediaPackage DVR & past classes and folder flags bare /out/v1/ URLs', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const liveFromActive = String(nowSec - 1800);
+  const liveToActive = String(nowSec + 3600);
+  const pastFrom = String(nowSec - 86400);
+  const pastTo = String(nowSec - 80000);
+
+  globalThis.fetch = async (input, init) => {
+    const requestUrl = String(input);
+    if (requestUrl.includes('/documents/edu_auth_sync/nexttoppers')) {
+      return firestoreResponse();
+    }
+    if (requestUrl.startsWith('https://course.nexttoppers.com/course/all-content')) {
+      return jsonResponse({
+        success: true,
+        data: [
+          {
+            type: 'content',
+            entity_type: 'file',
+            id: '35095',
+            title: 'Real Numbers | L2',
+            data: {
+              id: '35095',
+              file_type: 2,
+              video_type: 3,
+              file_url: 'https://d1oxe6vjn5slmc.cloudfront.net/out/v1/add3f5cf95c748ea91e6117fd6ca7607/index.m3u8',
+            },
+          },
+        ],
+      });
+    }
+    if (requestUrl.includes('content_id=35095')) {
+      return jsonResponse({
+        success: true,
+        data: {
+          id: '35095',
+          video_type: 3,
+          live_status: 1,
+          live_from: liveFromActive,
+          live_to: liveToActive,
+          file_url: 'https://d1oxe6vjn5slmc.cloudfront.net/out/v1/add3f5cf95c748ea91e6117fd6ca7607/index.m3u8',
+        },
+      });
+    }
+    if (requestUrl.includes('content_id=35001')) {
+      return jsonResponse({
+        success: true,
+        data: {
+          id: '35001',
+          video_type: 3,
+          live_status: 2,
+          live_from: pastFrom,
+          live_to: pastTo,
+          file_url: 'https://d1oxe6vjn5slmc.cloudfront.net/out/v1/add3f5cf95c748ea91e6117fd6ca7607/index.m3u8',
+        },
+      });
+    }
+    throw new Error(`Unexpected upstream request: ${requestUrl} (${init?.method || 'GET'})`);
+  };
+
+  try {
+    const folderRes = await worker.fetch(
+      new Request('https://worker.test/nt/api/folder?courseId=264&folderId=23537'),
+      {},
+      {},
+    );
+    const folderBody = await folderRes.json();
+    assert.equal(folderRes.status, 200);
+    assert.equal(folderBody.items[0].needsVideoResolve, true);
+
+    const liveRes = await worker.fetch(
+      new Request('https://worker.test/nt/api/resolve-video?contentId=35095&courseId=264'),
+      {},
+      {},
+    );
+    const liveBody = await liveRes.json();
+    assert.equal(liveRes.status, 200);
+    assert.equal(
+      liveBody.hlsUrl,
+      `https://d1oxe6vjn5slmc.cloudfront.net/out/v1/add3f5cf95c748ea91e6117fd6ca7607/index.m3u8?start=${liveFromActive}`,
+    );
+
+    const pastRes = await worker.fetch(
+      new Request('https://worker.test/nt/api/resolve-video?contentId=35001&courseId=264'),
+      {},
+      {},
+    );
+    const pastBody = await pastRes.json();
+    assert.equal(pastRes.status, 200);
+    assert.equal(
+      pastBody.hlsUrl,
+      `https://d1oxe6vjn5slmc.cloudfront.net/out/v1/add3f5cf95c748ea91e6117fd6ca7607/index.m3u8?start=${pastFrom}&end=${pastTo}`,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

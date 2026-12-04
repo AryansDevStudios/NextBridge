@@ -33,7 +33,9 @@ import {
   formatSeekTime,
   convertDownloadUrlToHls,
   isEncryptedNtDownloadUrl,
-  isLikelyBrokenNtHlsUrl
+  isLikelyBrokenNtHlsUrl,
+  isMediaPackageUrlMissingStart,
+  appendMediaPackageTimeWindow
 } from '../utils/playerHelpers';
 import RightSidePanel from './RightSidePanel';
 import NotesTaker from './NotesTaker';
@@ -121,7 +123,8 @@ const VideoPlayer = ({ item, onClose, user }) => {
       (!rawNtUrl && !rawNtHls) ||
       (isEncryptedNtDownloadUrl(rawNtUrl) && !hasUsableNtHls) ||
       isLikelyBrokenNtHlsUrl(rawNtHls) ||
-      isLikelyBrokenNtHlsUrl(rawNtUrl)
+      isLikelyBrokenNtHlsUrl(rawNtUrl) ||
+      isMediaPackageUrlMissingStart(rawNtHls || rawNtUrl)
     )
   );
 
@@ -132,7 +135,12 @@ const VideoPlayer = ({ item, onClose, user }) => {
       const baseUrl = (typeof pwApiService?.getPwBaseUrl === 'function' ? pwApiService.getPwBaseUrl() : getPwBaseUrl()) || '';
       return `${baseUrl}${candidate.startsWith('/') ? '' : '/'}${candidate}`;
     }
-    return candidate;
+    return appendMediaPackageTimeWindow(
+      candidate,
+      rawItem?.liveFrom ?? rawItem?.live_from,
+      rawItem?.liveTo ?? rawItem?.live_to,
+      rawItem?.liveStatus ?? rawItem?.live_status
+    );
   }, []);
 
   const [resolvedVideoItem, setResolvedVideoItem] = useState(() => {
@@ -155,13 +163,18 @@ const VideoPlayer = ({ item, onClose, user }) => {
         setResolvedVideoItem((prev) => ({ ...prev, ...res }));
         return null;
       }
-      const nextHls = res.hlsUrl || res.url;
+      const nextLiveStatus = res.liveStatus ?? item.liveStatus;
+      const nextLiveFrom = res.liveFrom ?? res.live_from ?? item.liveFrom ?? item.live_from ?? null;
+      const nextLiveTo = res.liveTo ?? res.live_to ?? item.liveTo ?? item.live_to ?? null;
+      const nextHls = appendMediaPackageTimeWindow(res.hlsUrl || res.url, nextLiveFrom, nextLiveTo, nextLiveStatus);
       setResolvedVideoItem((prev) => ({
         ...prev,
         url: nextHls,
         hlsUrl: nextHls,
-        isLive: Boolean(res.isLive || (res.liveStatus != null && res.liveStatus !== '' && Number(res.liveStatus) === 1)),
-        liveStatus: res.liveStatus ?? prev.liveStatus,
+        isLive: Boolean(res.isLive || (nextLiveStatus != null && nextLiveStatus !== '' && Number(nextLiveStatus) === 1)),
+        liveStatus: nextLiveStatus,
+        liveFrom: nextLiveFrom,
+        liveTo: nextLiveTo,
         duration: res.duration || prev.duration || 0,
         thumbnail: res.thumbnail || prev.thumbnail
       }));
@@ -204,7 +217,8 @@ const VideoPlayer = ({ item, onClose, user }) => {
         if (!res || !res.url) {
           const derived = convertDownloadUrlToHls(rawNtUrl);
           if (derived && derived.includes('.m3u8')) {
-            setResolvedVideoItem({ ...item, url: derived, hlsUrl: derived });
+            const windowed = appendMediaPackageTimeWindow(derived, item.liveFrom ?? item.live_from, item.liveTo ?? item.live_to, item.liveStatus);
+            setResolvedVideoItem({ ...item, url: windowed, hlsUrl: windowed });
             setIsResolvingVideo(false);
             return;
           }
@@ -218,13 +232,18 @@ const VideoPlayer = ({ item, onClose, user }) => {
           setIsResolvingVideo(false);
           return;
         }
-        const nextUrl = res.hlsUrl || res.url;
+        const nextLiveStatus = res.liveStatus ?? item.liveStatus;
+        const nextLiveFrom = res.liveFrom ?? res.live_from ?? item.liveFrom ?? item.live_from ?? null;
+        const nextLiveTo = res.liveTo ?? res.live_to ?? item.liveTo ?? item.live_to ?? null;
+        const nextUrl = appendMediaPackageTimeWindow(res.hlsUrl || res.url, nextLiveFrom, nextLiveTo, nextLiveStatus);
         setResolvedVideoItem({
           ...item,
           url: nextUrl,
           hlsUrl: nextUrl,
-          isLive: Boolean(res.isLive || (res.liveStatus != null && res.liveStatus !== '' && Number(res.liveStatus) === 1)),
-          liveStatus: res.liveStatus ?? item.liveStatus,
+          isLive: Boolean(res.isLive || (nextLiveStatus != null && nextLiveStatus !== '' && Number(nextLiveStatus) === 1)),
+          liveStatus: nextLiveStatus,
+          liveFrom: nextLiveFrom,
+          liveTo: nextLiveTo,
           duration: res.duration || item.duration || 0,
           thumbnail: res.thumbnail || item.thumbnail
         });
@@ -234,7 +253,8 @@ const VideoPlayer = ({ item, onClose, user }) => {
         if (isMounted) {
           const derived = convertDownloadUrlToHls(rawNtUrl);
           if (derived && derived.includes('.m3u8')) {
-            setResolvedVideoItem({ ...item, url: derived, hlsUrl: derived });
+            const windowed = appendMediaPackageTimeWindow(derived, item.liveFrom ?? item.live_from, item.liveTo ?? item.live_to, item.liveStatus);
+            setResolvedVideoItem({ ...item, url: windowed, hlsUrl: windowed });
             setIsResolvingVideo(false);
             return;
           }

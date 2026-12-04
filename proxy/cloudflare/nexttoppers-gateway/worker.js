@@ -239,7 +239,13 @@ export default {
                 }
 
                 // CloudFront HLS (.m3u8) derivation from download_urls or native stream
-                resolvedHlsUrl = deriveHlsStream(dataObj, primaryUrl);
+                const liveStatus = (dataObj.live_status != null && dataObj.live_status !== '') ? Number(dataObj.live_status) : null;
+                resolvedHlsUrl = appendMediaPackageTimeWindow(
+                  deriveHlsStream(dataObj, primaryUrl),
+                  dataObj.live_from,
+                  dataObj.live_to,
+                  liveStatus
+                );
                 primaryUrl = resolvedHlsUrl || bestMp4 || primaryUrl;
               }
 
@@ -254,6 +260,8 @@ export default {
                 duration: dataObj.duration || 0,
                 courseId,
                 isLocked: dataObj.is_locked ?? 0,
+                liveFrom: dataObj.live_from || null,
+                liveTo: dataObj.live_to || null,
               });
             }
           }
@@ -515,6 +523,35 @@ function deriveHlsStream(dataObj, fallbackUrl) {
   }
 
   return null;
+}
+
+function appendMediaPackageTimeWindow(rawUrl, liveFrom, liveTo = null, liveStatus = null) {
+  if (!rawUrl || typeof rawUrl !== 'string' || !/\/out\/v1\/.*\.m3u8/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const numFrom = Number(liveFrom);
+  if (!Number.isFinite(numFrom) || numFrom <= 0) return rawUrl;
+  const startSec = numFrom > 1e12 ? Math.floor(numFrom / 1000) : Math.floor(numFrom);
+  if (startSec <= 1000000000) return rawUrl;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if ((Number(liveStatus) === 0 && startSec > nowSec + 60) || nowSec < startSec - 60) {
+    return rawUrl;
+  }
+  try {
+    const u = new URL(rawUrl);
+    if (!u.searchParams.has('start')) u.searchParams.set('start', String(startSec));
+    const numTo = Number(liveTo);
+    const endSec = (Number.isFinite(numTo) && numTo > 0)
+      ? (numTo > 1e12 ? Math.floor(numTo / 1000) : Math.floor(numTo))
+      : null;
+    const isCurrentlyLive = liveStatus != null && liveStatus !== '' && Number(liveStatus) === 1;
+    if (!isCurrentlyLive && endSec && endSec > startSec && nowSec > endSec + 120 && !u.searchParams.has('end')) {
+      u.searchParams.set('end', String(endSec));
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 /**

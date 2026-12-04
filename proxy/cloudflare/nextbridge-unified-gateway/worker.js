@@ -444,6 +444,7 @@ async function handleNtFolder(url) {
             dataObj.video_type === 2 ||
             (!primaryUrl && thumbUrl.includes('ytimg.com/vi/'));
 
+          const liveStatus = (dataObj.live_status != null && dataObj.live_status !== '') ? Number(dataObj.live_status) : null;
           if (isYouTube) {
             const m = (primaryUrl || thumbUrl).match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
             const ytId = m ? m[1] : null;
@@ -453,11 +454,12 @@ async function handleNtFolder(url) {
             if (Array.isArray(parsedDownloadUrls) && parsedDownloadUrls.length > 0) {
               bestMp4 = parsedDownloadUrls[0]?.url;
             }
-            resolvedHlsUrl = deriveHlsStream(dataObj, primaryUrl);
-            primaryUrl = resolvedHlsUrl || bestMp4 || primaryUrl;
+            const derivedHls = deriveHlsStream(dataObj, primaryUrl);
+            resolvedHlsUrl = appendMediaPackageTimeWindow(derivedHls, dataObj.live_from, dataObj.live_to, liveStatus);
+            const windowedPrimary = appendMediaPackageTimeWindow(primaryUrl, dataObj.live_from, dataObj.live_to, liveStatus);
+            primaryUrl = resolvedHlsUrl || bestMp4 || windowedPrimary;
           }
 
-          const liveStatus = (dataObj.live_status != null && dataObj.live_status !== '') ? Number(dataObj.live_status) : null;
           items.push({
             id: itemId,
             title,
@@ -474,7 +476,10 @@ async function handleNtFolder(url) {
             liveFrom: dataObj.live_from || null,
             liveTo: dataObj.live_to || null,
             isLive: liveStatus === 1,
-            needsVideoResolve: !isYouTube && !(resolvedHlsUrl && resolvedHlsUrl.includes('.m3u8')) && !(primaryUrl && primaryUrl.includes('.m3u8')),
+            needsVideoResolve: !isYouTube && (
+              (!(resolvedHlsUrl && resolvedHlsUrl.includes('.m3u8')) && !(primaryUrl && primaryUrl.includes('.m3u8'))) ||
+              isMediaPackageUrlMissingStart(resolvedHlsUrl || primaryUrl)
+            ),
           });
         }
       }
@@ -578,8 +583,10 @@ function buildResolvedVideoPayload(details, contentId, courseId, source) {
     }
   }
 
-  const hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(details, rawUrl);
-  const finalUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || rawUrl);
+  const rawHls = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(details, rawUrl);
+  const hlsUrl = appendMediaPackageTimeWindow(rawHls, details.live_from, details.live_to, liveStatus);
+  const windowedRawUrl = appendMediaPackageTimeWindow(rawUrl, details.live_from, details.live_to, liveStatus);
+  const finalUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || windowedRawUrl);
 
   return {
     success: true,
@@ -676,8 +683,10 @@ async function handleNtLive(url) {
     const isYtBare = /^[a-zA-Z0-9_-]{11}$/.test(rawUrl);
     const ytMatch = (rawUrl || thumb).match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
     const ytId = isYtBare ? rawUrl : (ytMatch && (rawUrl.includes('youtube') || rawUrl.includes('youtu.be') || !rawUrl) ? ytMatch[1] : null);
-    const hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(raw, rawUrl);
+    const rawHlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(raw, rawUrl);
     const liveStatus = (raw.live_status != null && raw.live_status !== '') ? Number(raw.live_status) : fallbackStatus;
+    const hlsUrl = appendMediaPackageTimeWindow(rawHlsUrl, raw.live_from, raw.live_to, liveStatus);
+    const windowedRawUrl = appendMediaPackageTimeWindow(rawUrl, raw.live_from, raw.live_to, liveStatus);
 
     return {
       id,
@@ -685,7 +694,7 @@ async function handleNtLive(url) {
       courseId: cId,
       title: (raw.title || 'Live Class').trim(),
       type: 'video',
-      url: ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || rawUrl),
+      url: ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || windowedRawUrl),
       hlsUrl: hlsUrl || null,
       thumbnail: thumb || null,
       duration: Number(raw.duration || 0),
@@ -694,7 +703,7 @@ async function handleNtLive(url) {
       liveFrom: raw.live_from || null,
       liveTo: raw.live_to || null,
       isDynamicNt: true,
-      needsVideoResolve: !ytId && !hlsUrl && !rawUrl,
+      needsVideoResolve: !ytId && ((!hlsUrl && !windowedRawUrl) || isMediaPackageUrlMissingStart(hlsUrl || windowedRawUrl)),
     };
   };
 
@@ -1793,6 +1802,43 @@ function deriveHlsStream(dataObj, fallbackUrl) {
   }
 
   return null;
+}
+
+function isMediaPackageUrlMissingStart(rawUrl) {
+  return typeof rawUrl === 'string' && /\/out\/v1\/.*\.m3u8/i.test(rawUrl) && !/[?&]start=\d+/i.test(rawUrl);
+}
+
+function appendMediaPackageTimeWindow(rawUrl, liveFrom, liveTo = null, liveStatus = null) {
+  if (!rawUrl || typeof rawUrl !== 'string' || !/\/out\/v1\/.*\.m3u8/i.test(rawUrl)) {
+    return rawUrl;
+  }
+  const numFrom = Number(liveFrom);
+  if (!Number.isFinite(numFrom) || numFrom <= 0) return rawUrl;
+  const startSec = numFrom > 1e12 ? Math.floor(numFrom / 1000) : Math.floor(numFrom);
+  if (startSec <= 1000000000) return rawUrl;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if ((Number(liveStatus) === 0 && startSec > nowSec + 60) || nowSec < startSec - 60) {
+    return rawUrl;
+  }
+
+  try {
+    const u = new URL(rawUrl);
+    if (!u.searchParams.has('start')) {
+      u.searchParams.set('start', String(startSec));
+    }
+    const numTo = Number(liveTo);
+    const endSec = (Number.isFinite(numTo) && numTo > 0)
+      ? (numTo > 1e12 ? Math.floor(numTo / 1000) : Math.floor(numTo))
+      : null;
+    const isCurrentlyLive = liveStatus != null && liveStatus !== '' && Number(liveStatus) === 1;
+    if (!isCurrentlyLive && endSec && endSec > startSec && nowSec > endSec + 120 && !u.searchParams.has('end')) {
+      u.searchParams.set('end', String(endSec));
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
 }
 
 async function parseContentDetailsResponse(res) {

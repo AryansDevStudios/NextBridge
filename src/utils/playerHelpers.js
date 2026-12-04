@@ -57,3 +57,59 @@ export function convertDownloadUrlToHls(rawUrl) {
   return rawUrl;
 }
 
+export function isMediaPackageDvrUrl(rawUrl) {
+  return typeof rawUrl === 'string' && /\/out\/v1\/.*\.m3u8/i.test(rawUrl);
+}
+
+export function isMediaPackageUrlMissingStart(rawUrl) {
+  return isMediaPackageDvrUrl(rawUrl) && !/[?&]start=\d+/i.test(rawUrl);
+}
+
+function normalizeEpochSeconds(val) {
+  if (val == null || val === '') return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const secs = num > 1e12 ? Math.floor(num / 1000) : Math.floor(num);
+  return secs > 1000000000 ? secs : null;
+}
+
+/**
+ * Append MediaPackage `?start=<liveFrom>` (and `&end=<liveTo>` once an ended live session has settled)
+ * so CloudFront `/out/v1/.../index.m3u8` serves the full DVR event timeline or complete past VOD instead of a 60s window.
+ */
+export function appendMediaPackageTimeWindow(
+  rawUrl,
+  liveFrom,
+  liveTo = null,
+  liveStatus = null,
+  nowEpochSec = Math.floor(Date.now() / 1000),
+) {
+  if (!isMediaPackageDvrUrl(rawUrl)) return rawUrl;
+
+  const startSec = normalizeEpochSeconds(liveFrom);
+  if (!startSec) return rawUrl;
+
+  // Don't append future start timestamps for upcoming streams that haven't begun yet
+  if (Number(liveStatus) === 0 && startSec > nowEpochSec + 60) {
+    return rawUrl;
+  }
+  if (nowEpochSec < startSec - 60) {
+    return rawUrl;
+  }
+
+  try {
+    const u = new URL(rawUrl);
+    if (!u.searchParams.has('start')) {
+      u.searchParams.set('start', String(startSec));
+    }
+
+    const endSec = normalizeEpochSeconds(liveTo);
+    const isCurrentlyLive = liveStatus != null && liveStatus !== '' && Number(liveStatus) === 1;
+    if (!isCurrentlyLive && endSec && endSec > startSec && nowEpochSec > endSec + 120 && !u.searchParams.has('end')) {
+      u.searchParams.set('end', String(endSec));
+    }
+    return u.toString();
+  } catch {
+    return rawUrl;
+  }
+}

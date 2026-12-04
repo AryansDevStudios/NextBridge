@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  appendMediaPackageTimeWindow,
   convertDownloadUrlToHls,
   isEncryptedNtDownloadUrl,
   isLikelyBrokenNtHlsUrl,
+  isMediaPackageUrlMissingStart,
 } from './playerHelpers.js';
 
 test('convertDownloadUrlToHls derives 6-char suffix for 20-digit hashes and 7-char for 21-digit hashes', () => {
@@ -42,5 +44,36 @@ test('isLikelyBrokenNtHlsUrl flags legacy wrong suffix and bogus video_VOD HLS U
   assert.equal(
     isLikelyBrokenNtHlsUrl('https://dylnd2lqy6eys.cloudfront.net/file_library/videos/vod_non_drm_ios/4930705/1795175862_6002354787888545/s/1795175849634_428704373158664800_video_VOD.m3u8'),
     false,
+  );
+});
+
+test('appendMediaPackageTimeWindow appends ?start= for active live DVR and ?start=&end= for ended classes', () => {
+  const baseLive = 'https://d1oxe6vjn5slmc.cloudfront.net/out/v1/add3f5cf95c748ea91e6117fd6ca7607/index.m3u8';
+  assert.equal(isMediaPackageUrlMissingStart(baseLive), true);
+
+  // Active live class (now is 1000s after liveFrom, within scheduled liveTo)
+  assert.equal(
+    appendMediaPackageTimeWindow(baseLive, '1796383714', '1796394600', 1, 1796384714),
+    `${baseLive}?start=1796383714`,
+  );
+
+  // Ended class (> 2 mins past liveTo, liveStatus !== 1) gets bounded VOD &end= too
+  assert.equal(
+    appendMediaPackageTimeWindow(baseLive, '1796383714', '1796394600', 2, 1796396000),
+    `${baseLive}?start=1796383714&end=1796394600`,
+  );
+
+  // Upcoming class (future liveFrom) keeps raw URL untouched
+  assert.equal(
+    appendMediaPackageTimeWindow(baseLive, '1796396400', '1796407200', 0, 1796387465),
+    baseLive,
+  );
+
+  // Already has start= param -> never duplicates
+  const withStart = `${baseLive}?start=1796383714`;
+  assert.equal(isMediaPackageUrlMissingStart(withStart), false);
+  assert.equal(
+    appendMediaPackageTimeWindow(withStart, '1796383714', '1796394600', 1, 1796384714),
+    withStart,
   );
 });
