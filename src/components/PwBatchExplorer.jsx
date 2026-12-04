@@ -27,7 +27,8 @@ import {
   Clock,
   ExternalLink,
   RefreshCw,
-  Paperclip
+  Paperclip,
+  Radio
 } from 'lucide-react';
 import { pwApiService } from '../services/PwApiService';
 import { getBatchDisplayName } from '../utils/batchConfig';
@@ -156,6 +157,7 @@ export default function PwBatchExplorer({
   const [searchQuery, setSearchQuery] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [liveToast, setLiveToast] = useState('');
+  const [todaysClasses, setTodaysClasses] = useState([]);
 
   // Watched state tracking in localStorage
   const [watchedSet, setWatchedSet] = useState(() => {
@@ -182,10 +184,19 @@ export default function PwBatchExplorer({
     });
   };
 
-  // 1. Fetch Batch Subjects & Deep-Link Hydration
+  // 1. Fetch Batch Subjects, Today's Live Schedule & Deep-Link Hydration
   useEffect(() => {
     let isMounted = true;
     setLoading(true);
+    setTodaysClasses([]);
+
+    pwApiService.getTodaysSchedule(batchId)
+      .then(list => {
+        if (isMounted && Array.isArray(list)) {
+          setTodaysClasses(list);
+        }
+      })
+      .catch(() => {});
 
     pwApiService.getBatchSubjects(batchId)
       .then(subs => {
@@ -833,6 +844,111 @@ export default function PwBatchExplorer({
           </button>
         )}
       </div>
+
+      {/* ── TODAY'S PW LIVE & SCHEDULED CLASSES ── */}
+      {level === 'subjects' && !searchQuery && todaysClasses.length > 0 && (
+        <div style={{ marginBottom: '18px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+            <Radio size={16} style={{ color: '#ef4444' }} />
+            <span style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+              Today&apos;s Live &amp; Scheduled Classes
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '12px', overflowX: 'auto', paddingBottom: '6px' }}>
+            {todaysClasses.map((cls, idx) => {
+              const sId = String(cls._id || cls.scheduleId || cls.id || idx);
+              const subObj = cls.subjectId || {};
+              const subId = String(subObj._id || cls.batchSubjectId || cls.subject_id || '');
+              const nowMs = Date.now();
+              const startMs = cls.startTime ? new Date(cls.startTime).getTime() : 0;
+              const endMs = cls.endTime ? new Date(cls.endTime).getTime() : 0;
+              const isLiveNow = Boolean(
+                cls.status === 'LIVE' ||
+                cls.isLive ||
+                (startMs > 0 && endMs > 0 && nowMs >= startMs && nowMs <= endMs)
+              );
+              const isUpcoming = startMs > nowMs;
+              const timeStr = startMs > 0
+                ? new Date(startMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                : '';
+
+              return (
+                <div
+                  key={`pw-today-${sId}`}
+                  onClick={() => {
+                    if (!onPlayVideo) return;
+                    onPlayVideo({
+                      id: sId,
+                      scheduleId: sId,
+                      batchId,
+                      subjectId: subId,
+                      masterId: subId,
+                      videoId: cls.videoDetails?._id || cls.videoId || '',
+                      title: cls.topic || cls.title || 'PW Class',
+                      subject_name: subObj.name || cls.subjectName || 'Live Class',
+                      thumbnail: cls.videoDetails?.image || cls.thumbnail || '',
+                      type: 'video',
+                      url: cls.url || '',
+                      isDynamicPw: true,
+                      isLive: isLiveNow,
+                      provider: 'Physics Wallah',
+                    });
+                  }}
+                  style={{
+                    minWidth: '240px',
+                    maxWidth: '280px',
+                    background: isLiveNow
+                      ? 'linear-gradient(135deg, rgba(220,38,38,0.14) 0%, var(--panel-bg) 100%)'
+                      : 'var(--panel-bg)',
+                    border: isLiveNow
+                      ? '1px solid rgba(239, 68, 68, 0.45)'
+                      : '1px solid var(--border-color)',
+                    borderRadius: '12px',
+                    padding: '12px',
+                    cursor: 'pointer',
+                    flexShrink: 0,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '6px'
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    {isLiveNow ? (
+                      <span className="yt-meta-live-pill">
+                        <span className="yt-live-dot" />
+                        LIVE NOW
+                      </span>
+                    ) : (
+                      <span style={{
+                        fontSize: '0.68rem',
+                        fontWeight: 700,
+                        padding: '2px 7px',
+                        borderRadius: '999px',
+                        background: isUpcoming ? 'rgba(245, 158, 11, 0.16)' : 'rgba(59, 130, 246, 0.15)',
+                        color: isUpcoming ? '#fbbf24' : '#93c5fd',
+                        border: isUpcoming ? '1px solid rgba(245, 158, 11, 0.35)' : '1px solid rgba(59, 130, 246, 0.3)'
+                      }}>
+                        {isUpcoming ? 'UPCOMING' : 'RECORDED'}
+                      </span>
+                    )}
+                    {timeStr && (
+                      <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>{timeStr}</span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: '0.85rem', fontWeight: 700, color: 'var(--text-primary)', lineHeight: 1.35, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                    {cls.topic || cls.title || 'Scheduled Lecture'}
+                  </div>
+                  {subObj.name && (
+                    <div style={{ fontSize: '0.72rem', color: 'var(--accent)', fontWeight: 600 }}>
+                      {subObj.name}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* ── PW LEVEL TABS (Styled in Dark Theme with Gold/Amber Accents) ── */}
       <div style={{

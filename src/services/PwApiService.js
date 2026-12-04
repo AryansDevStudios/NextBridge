@@ -4,16 +4,9 @@
  * from NextHope gateway without requiring a local database or custom server.
  */
 
-const PW_GATEWAYS = [
-  'https://nextbridgeapi.adsbackend01.workers.dev',
-  'https://nextbridgeapi.adsbackend04.workers.dev',
-  'https://nextbridgeapi.adsbackend05.workers.dev',
-  'https://nextbridge-pw-gateway.adsbackend01.workers.dev',
-  'https://nextbridgeapi.adsbackend02.workers.dev',
-  'https://nextbridgeapi.adsbackend03.workers.dev',
-  'https://nextbridgeapi.adsbackend06.workers.dev',
-  'https://nexthope-pw.space-z.ai'
-];
+import { CLOUDFLARE_WORKERS, getNextWorkerBase, getRotatedWorkers } from '../utils/workerPool';
+
+const PW_GATEWAYS = [...CLOUDFLARE_WORKERS, 'https://nexthope-pw.space-z.ai'];
 
 const FIREBASE_DB_URL = 'https://nxttopperindexdb-default-rtdb.asia-southeast1.firebasedatabase.app';
 const batchCache = new Map();
@@ -39,8 +32,8 @@ async function getCachedBatchData(batchId) {
   return null;
 }
 
-// Active base URL defaults to our high-speed unified Cloudflare Edge Gateway
-let activeBaseUrl = PW_GATEWAYS[0];
+// Track last healthy worker while still rotating across all 6 to avoid hitting free-tier limits
+let activeBaseUrl = getNextWorkerBase();
 
 export function getPwBaseUrl() {
   return activeBaseUrl;
@@ -70,11 +63,12 @@ const memoryCache = new Map();
 
 async function callRpc(action, params = {}, method = 'GET', payload = null) {
   const cacheKey = `${action}:${JSON.stringify(params)}`;
-  if (memoryCache.has(cacheKey)) {
+  const isVolatileLiveAction = action === 'pw_tdy_sch' || action === 'parcham_vid';
+  if (!isVolatileLiveAction && memoryCache.has(cacheKey)) {
     return memoryCache.get(cacheKey);
   }
 
-  const gateways = [activeBaseUrl, ...PW_GATEWAYS.filter(g => g !== activeBaseUrl)];
+  const gateways = getRotatedWorkers(['https://nexthope-pw.space-z.ai']);
   let lastError = null;
 
   for (const baseUrl of gateways) {
@@ -103,9 +97,10 @@ async function callRpc(action, params = {}, method = 'GET', payload = null) {
         throw new Error(json.error);
       }
 
-      // Success! Keep active base URL sticky
       activeBaseUrl = baseUrl;
-      memoryCache.set(cacheKey, json.data);
+      if (!isVolatileLiveAction) {
+        memoryCache.set(cacheKey, json.data);
+      }
       return json.data;
     } catch (err) {
       lastError = err;
@@ -710,14 +705,15 @@ export const pwApiService = {
     return {
       manifestUrl,
       clearKeys: data.clearKeys || null,
-      kind: data.kind || 'dash'
+      kind: data.kind || 'dash',
+      isLive: Boolean(data.isLive)
     };
   }
 };
 
 /**
  * Transforms any static.pw.live URL into a CORS-safe proxied URL using our
- * high-performance Cloudflare Edge Gateway (Tier 1) as primary.
+ * load-balanced 6-worker Cloudflare Edge Gateway cluster as primary.
  */
 export function toProxiedPdfUrl(url) {
   if (!url || typeof url !== 'string') return '';
@@ -725,10 +721,8 @@ export function toProxiedPdfUrl(url) {
   if (url.includes('static.pw.live') && stripped.length < 5) {
     return ''; // Never proxy bare domain
   }
-  // If already proxied via Cloudflare, Netlify, or Render, return as is
   if (
     url.includes('workers.dev/api/proxy') ||
-    url.includes('corsproxy-bppd.onrender.com') ||
     url.startsWith('/api/pw-static') ||
     url.includes('/api/pw-static/')
   ) {
@@ -736,8 +730,7 @@ export function toProxiedPdfUrl(url) {
   }
 
   if (url.includes('static.pw.live')) {
-    // Tier 1 Primary: Cloudflare Edge Worker Proxy (adsbackend01...06)
-    const baseUrl = activeBaseUrl.includes('workers.dev') ? activeBaseUrl : 'https://nextbridgeapi.adsbackend01.workers.dev';
+    const baseUrl = getNextWorkerBase();
     return `${baseUrl}/api/proxy?url=${encodeURIComponent(url)}`;
   }
 
@@ -746,19 +739,16 @@ export function toProxiedPdfUrl(url) {
 
 /**
  * Generates an ordered waterfall array of proxy candidate URLs according to priority:
- * Tier 1: Cloudflare Edge Workers (adsbackend01 through adsbackend06)
+ * Tier 1: Rotated 6 Cloudflare Edge Workers (adsbackend01 through adsbackend06)
  * Tier 2: Netlify Edge Reverse Proxy CDN (/api/pw-static/...)
- * Tier 3: Render Proxy (corsproxy-bppd.onrender.com)
- * Tier 4: Backup Archive Proxy & Direct Fallback
+ * Tier 3: Direct Fallback
  */
 export function getPdfProxyCandidates(url) {
   if (!url || typeof url !== 'string') return [];
   const rawUrl = url.trim();
 
-  // Extract clean target URL if already wrapped in a proxy
   let targetUrl = rawUrl;
   if (
-    targetUrl.includes('corsproxy-bppd.onrender.com') ||
     targetUrl.includes('/api/proxy?url=') ||
     targetUrl.includes('/proxy/pdf?url=')
   ) {
@@ -772,29 +762,18 @@ export function getPdfProxyCandidates(url) {
   const encodedTarget = encodeURIComponent(targetUrl);
   const candidates = [];
 
-  // Direct access first if already a CORS-friendly domain (e.g. AWS CloudFront)
   if (targetUrl.includes('cloudfront.net')) {
     candidates.push(targetUrl);
   }
 
-  // ─── TIER 1: Cloudflare Edge Workers Cluster (adsbackend01 to adsbackend06) ───
-  const cfWorkers = [
-    'https://nextbridgeapi.adsbackend01.workers.dev',
-    'https://nextbridgeapi.adsbackend02.workers.dev',
-    'https://nextbridgeapi.adsbackend03.workers.dev',
-    'https://nextbridgeapi.adsbackend04.workers.dev',
-    'https://nextbridgeapi.adsbackend05.workers.dev',
-    'https://nextbridgeapi.adsbackend06.workers.dev',
-    'https://nextbridge-pw-gateway.adsbackend01.workers.dev'
-  ];
-
+  // ─── TIER 1: Rotated 6-Worker Cloudflare Edge Cluster ───
+  const cfWorkers = getRotatedWorkers();
   for (const gw of cfWorkers) {
     candidates.push(`${gw}/api/proxy?url=${encodedTarget}`);
   }
 
-  // Also include direct Cloudflare lxpdf handler if available
   if (targetUrl.includes('static.pw.live')) {
-    candidates.push(`https://nextbridgeapi.adsbackend01.workers.dev/api/lxpdf/${encodedTarget}`);
+    candidates.push(`${cfWorkers[0]}/api/lxpdf/${encodedTarget}`);
   }
 
   // ─── TIER 2: Netlify Edge Reverse Proxy CDN ───
@@ -816,14 +795,7 @@ export function getPdfProxyCandidates(url) {
     }
   }
 
-  // ─── TIER 3: Render Proxy ───
-  candidates.push(`https://corsproxy-bppd.onrender.com/proxy?url=${encodedTarget}`);
-
-  // ─── TIER 4: Backup Render Archive Proxy & Direct Fallback ───
-  candidates.push(`https://nxttoppers-archive.onrender.com/api/proxy/pdf?url=${encodedTarget}`);
   candidates.push(targetUrl);
-
-  // Return unique, valid candidate list
   return Array.from(new Set(candidates.filter(Boolean)));
 }
 

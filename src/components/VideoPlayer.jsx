@@ -84,6 +84,13 @@ const VideoPlayer = ({ item, onClose, user }) => {
     )
   );
 
+  const isNtVideoNeedingResolution = Boolean(
+    item.type !== 'pdf' &&
+    !item.isDynamicPw &&
+    (item.isDynamicNt || item.courseId || item.needsVideoResolve) &&
+    (!item.url && !item.hlsUrl)
+  );
+
   const resolveInitialFullUrl = useCallback((rawItem) => {
     if (!rawItem?.url) return '';
     if (rawItem.url.startsWith('/manifest/') || rawItem.url.startsWith('/')) {
@@ -94,25 +101,30 @@ const VideoPlayer = ({ item, onClose, user }) => {
   }, []);
 
   const [resolvedVideoItem, setResolvedVideoItem] = useState(() => {
-    if (isVideoNeedingResolution) {
+    if (isVideoNeedingResolution || isNtVideoNeedingResolution) {
       return { ...item, url: '' };
     }
     return { ...item, url: resolveInitialFullUrl(item) };
   });
-  const [isResolvingVideo, setIsResolvingVideo] = useState(isVideoNeedingResolution);
+  const [isResolvingVideo, setIsResolvingVideo] = useState(isVideoNeedingResolution || isNtVideoNeedingResolution);
   const [videoResolveError, setVideoResolveError] = useState('');
+  const [resolvedYouTubeUrl, setResolvedYouTubeUrl] = useState('');
 
   useEffect(() => {
     let isMounted = true;
+    setVideoResolveError('');
+    setResolvedYouTubeUrl('');
+
     if (isVideoNeedingResolution) {
       setIsResolvingVideo(true);
-      pwApiService.getVideoPlaybackInfo(item).then(({ manifestUrl, clearKeys }) => {
+      pwApiService.getVideoPlaybackInfo(item).then(({ manifestUrl, clearKeys, kind, isLive }) => {
         if (isMounted) {
           setResolvedVideoItem({
             ...item,
             url: manifestUrl,
             clearKeys,
-            isDash: true
+            isDash: kind !== 'hls',
+            isLive: Boolean(isLive || item.isLive)
           });
           setIsResolvingVideo(false);
         }
@@ -123,12 +135,44 @@ const VideoPlayer = ({ item, onClose, user }) => {
           setIsResolvingVideo(false);
         }
       });
+    } else if (isNtVideoNeedingResolution) {
+      setIsResolvingVideo(true);
+      ntApiService.resolveVideoUrl(item).then((res) => {
+        if (!isMounted) return;
+        if (!res || !res.url) {
+          setVideoResolveError('Video stream is not yet published for this lecture.');
+          setIsResolvingVideo(false);
+          return;
+        }
+        if (res.isYouTube || res.url.includes('youtube.com') || res.url.includes('youtu.be')) {
+          setResolvedYouTubeUrl(res.url);
+          setResolvedVideoItem({ ...item, ...res });
+          setIsResolvingVideo(false);
+          return;
+        }
+        setResolvedVideoItem({
+          ...item,
+          url: res.url,
+          hlsUrl: res.hlsUrl || res.url,
+          isLive: Boolean(res.isLive || Number(res.liveStatus) === 1),
+          liveStatus: res.liveStatus ?? item.liveStatus,
+          duration: res.duration || item.duration || 0,
+          thumbnail: res.thumbnail || item.thumbnail
+        });
+        setIsResolvingVideo(false);
+      }).catch(err => {
+        console.error('Failed to resolve NT video stream:', err);
+        if (isMounted) {
+          setVideoResolveError('Video stream is currently unavailable on Next Toppers.');
+          setIsResolvingVideo(false);
+        }
+      });
     } else {
       setResolvedVideoItem({ ...item, url: resolveInitialFullUrl(item) });
       setIsResolvingVideo(false);
     }
     return () => { isMounted = false; };
-  }, [item, isVideoNeedingResolution, resolveInitialFullUrl]);
+  }, [item, isVideoNeedingResolution, isNtVideoNeedingResolution, resolveInitialFullUrl]);
 
   const isDirectCloudFrontPdf = Boolean(
     item.type === 'pdf' &&
@@ -441,9 +485,8 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
           if (isMounted) {
             setIsResolvingPdf(false);
             setPdfResolveError(e.message || 'Failed to load PDF document');
-            if (item.url) {
-              const fallbackUrl = isNtPdfNeedingResolution ? ntApiService.toProxiedUrl(item.url) : toProxiedPdfUrl(item.url);
-              setResolvedPdfUrl(fallbackUrl);
+            if (item.url && !isNtPdfNeedingResolution) {
+              setResolvedPdfUrl(toProxiedPdfUrl(item.url));
             }
           }
         }
@@ -1124,27 +1167,71 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
             {isResolvingVideo ? (
               <div style={{ width: '100%', aspectRatio: '16/9', background: '#000', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#9ca3af' }}>
                 <Loader2 size={32} className="spin-icon" style={{ marginBottom: '16px' }} />
-                <span>Loading video stream...</span>
+                <span>Resolving video stream...</span>
               </div>
             ) : videoResolveError ? (
-              <div style={{ width: '100%', aspectRatio: '16/9', background: '#000', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ef4444' }}>
-                <span style={{ marginBottom: '8px' }}>{videoResolveError}</span>
-                <button onClick={onClose} style={{ padding: '8px 16px', background: 'rgba(255,255,255,0.1)', color: '#fff', border: 'none', borderRadius: '4px' }}>Close</button>
+              <div style={{ width: '100%', aspectRatio: '16/9', background: '#000', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#ef4444', padding: '20px', textAlign: 'center' }}>
+                <span style={{ marginBottom: '12px' }}>{videoResolveError}</span>
+                <button onClick={onClose} style={{ padding: '8px 18px', background: 'rgba(255,255,255,0.1)', color: '#fff', border: 'none', borderRadius: '6px', cursor: 'pointer' }}>Close</button>
+              </div>
+            ) : resolvedYouTubeUrl ? (
+              <div style={{ width: '100%', aspectRatio: '16/9', background: '#09090b', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', position: 'relative', overflow: 'hidden', padding: '24px', textAlign: 'center' }}>
+                {resolvedVideoItem.thumbnail && (
+                  <img
+                    src={resolvedVideoItem.thumbnail}
+                    alt=""
+                    style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'cover', opacity: 0.25, filter: 'blur(4px)' }}
+                  />
+                )}
+                <div style={{ position: 'relative', zIndex: 2, maxWidth: '420px' }}>
+                  <h3 style={{ color: '#fff', fontSize: '1.05rem', fontWeight: 700, marginBottom: '8px' }}>
+                    {resolvedVideoItem.isLive ? 'Live Class Hosted on YouTube' : 'Lecture Hosted on YouTube'}
+                  </h3>
+                  <p style={{ color: '#d1d5db', fontSize: '0.84rem', marginBottom: '16px' }}>
+                    This session streams directly via YouTube. Tap below to open it in YouTube.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (Capacitor.isNativePlatform()) {
+                        window.open(resolvedYouTubeUrl, '_system');
+                      } else {
+                        window.open(resolvedYouTubeUrl, '_blank', 'noopener,noreferrer');
+                      }
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '8px',
+                      padding: '10px 20px',
+                      borderRadius: '10px',
+                      border: 'none',
+                      background: '#dc2626',
+                      color: '#fff',
+                      fontWeight: 700,
+                      fontSize: '0.9rem',
+                      cursor: 'pointer'
+                    }}
+                  >
+                    <ExternalLink size={16} />
+                    <span>Open on YouTube</span>
+                  </button>
+                </div>
               </div>
             ) : (
               <YouTubePlayerCore
                 item={resolvedVideoItem}
                 url={resolvedVideoItem.url}
-              user={user}
-              onClose={onClose}
-              notes={notes}
-              onAddNote={handleAddNote}
-              onDeleteNote={handleDeleteNote}
-              activePanel={activePanel}
-              setActivePanel={setActivePanel}
-              isAudioOnly={isAudioOnlyMode}
-              onToggleAudioOnly={() => setIsAudioOnlyMode(!isAudioOnlyMode)}
-            />
+                user={user}
+                onClose={onClose}
+                notes={notes}
+                onAddNote={handleAddNote}
+                onDeleteNote={handleDeleteNote}
+                activePanel={activePanel}
+                setActivePanel={setActivePanel}
+                isAudioOnly={isAudioOnlyMode}
+                onToggleAudioOnly={() => setIsAudioOnlyMode(!isAudioOnlyMode)}
+              />
             )}
 
             <div className="yt-info-section" style={{ padding: '16px 4px' }}>
@@ -1153,6 +1240,12 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
               </h1>
 
               <div className="yt-meta" style={{ marginBottom: 14 }}>
+                {(resolvedVideoItem?.isLive || Number(resolvedVideoItem?.liveStatus) === 1) && (
+                  <span className="yt-meta-live-pill">
+                    <span className="yt-live-dot" />
+                    LIVE
+                  </span>
+                )}
                 {(item.subject_name || item.subjectName) && (
                   <span className="yt-meta-item" style={{ fontWeight: 600, color: 'var(--accent, #f59e0b)' }}>
                     {item.subject_name || item.subjectName}
@@ -1164,10 +1257,10 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
                     {formatDate(item.created_at)}
                   </span>
                 )}
-                {item.duration > 0 && (
+                {(resolvedVideoItem?.duration > 0 || item.duration > 0) && !resolvedVideoItem?.isLive && (
                   <span className="yt-meta-item">
                     <Clock size={15} />
-                    {formatDuration(item.duration)}
+                    {formatDuration(resolvedVideoItem?.duration || item.duration)}
                   </span>
                 )}
               </div>

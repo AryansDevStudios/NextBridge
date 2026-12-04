@@ -34,7 +34,8 @@ import {
   Megaphone,
   Layers,
   Settings,
-  Code2
+  Code2,
+  Radio
 } from 'lucide-react';
 import VideoPlayer from './VideoPlayer';
 import NcertTextbookHub from './NcertTextbookHub';
@@ -145,6 +146,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
   const [pwLoading, setPwLoading] = useState(false);
   const [ntFoldersMap, setNtFoldersMap] = useState({});
   const [ntLoading, setNtLoading] = useState(false);
+  const [ntLiveState, setNtLiveState] = useState({ live: [], upcoming: [] });
 
   const [downloadedLectures, setDownloadedLectures] = useState([]);
   const [downloadPath, setDownloadPath] = useState([]); // Hierarchical path for Downloaded tab
@@ -1068,6 +1070,17 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
 
   useEffect(() => {
     fetchCourseData(activeBatchId);
+    let mounted = true;
+    const isPw = String(activeBatchId || '').startsWith('pw_');
+    if (activeBatchId && !isPw) {
+      const cleanId = String(activeBatchId).replace(/_old$/i, '');
+      ntApiService.getLiveClasses(cleanId).then((res) => {
+        if (mounted && res) setNtLiveState(res);
+      });
+    } else {
+      setNtLiveState({ live: [], upcoming: [] });
+    }
+    return () => { mounted = false; };
   }, [activeBatchId]);
 
   // Load PW chapters & items dynamically when navigating
@@ -2942,6 +2955,83 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
             </div>
           )}
 
+          {/* NextToppers Live & Upcoming Classes Strip */}
+          {currentPath.length === 0 && !searchQuery && (ntLiveState.live.length > 0 || ntLiveState.upcoming.length > 0) && (
+            <div style={{ marginBottom: '20px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
+                <Radio size={16} style={{ color: '#ef4444' }} />
+                <span style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)' }}>
+                  Live & Upcoming Classes
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: '12px', overflowX: 'auto', paddingBottom: '6px' }}>
+                {ntLiveState.live.map((liveItem) => (
+                  <div
+                    key={`nt-live-${liveItem.id}`}
+                    onClick={() => handlePlayVideo(liveItem)}
+                    style={{
+                      minWidth: '250px',
+                      maxWidth: '280px',
+                      background: 'linear-gradient(135deg, rgba(220,38,38,0.14) 0%, var(--panel-bg) 100%)',
+                      border: '1px solid rgba(239, 68, 68, 0.45)',
+                      borderRadius: '12px',
+                      padding: '12px',
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span className="yt-meta-live-pill">
+                        <span className="yt-live-dot" />
+                        LIVE NOW
+                      </span>
+                      <Play size={14} style={{ color: '#ef4444' }} />
+                    </div>
+                    <div style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-primary)', lineHeight: 1.35, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                      {liveItem.title}
+                    </div>
+                  </div>
+                ))}
+                {ntLiveState.upcoming.map((upItem) => (
+                  <div
+                    key={`nt-up-${upItem.id}`}
+                    onClick={() => handlePlayVideo(upItem)}
+                    style={{
+                      minWidth: '240px',
+                      maxWidth: '270px',
+                      background: 'var(--panel-bg)',
+                      border: '1px solid rgba(245, 158, 11, 0.35)',
+                      borderRadius: '12px',
+                      padding: '12px',
+                      cursor: 'pointer',
+                      flexShrink: 0,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '6px'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <span style={{ fontSize: '0.68rem', fontWeight: 800, padding: '2px 7px', borderRadius: '999px', background: 'rgba(245, 158, 11, 0.16)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)' }}>
+                        UPCOMING
+                      </span>
+                      {upItem.liveFrom && (
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>
+                          {new Date(Number(upItem.liveFrom) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-primary)', lineHeight: 1.35, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+                      {upItem.title}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Continue Watching Section (Home Screen Only) */}
           {currentPath.length === 0 && !searchQuery && continueWatchingItems.length > 0 && (
             <div style={{ marginBottom: '20px' }}>
@@ -3152,6 +3242,17 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                         <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                           <Calendar size={14} />
                           {formatDate(item.created_at)}
+                        </span>
+                      )}
+                      {(item.isLive || Number(item.liveStatus) === 1) && (
+                        <span className="yt-meta-live-pill">
+                          <span className="yt-live-dot" />
+                          LIVE
+                        </span>
+                      )}
+                      {Number(item.liveStatus) === 0 && (
+                        <span style={{ fontSize: '0.7rem', fontWeight: 800, background: 'rgba(245, 158, 11, 0.16)', color: '#fbbf24', border: '1px solid rgba(245, 158, 11, 0.35)', padding: '2px 7px', borderRadius: 999 }}>
+                          UPCOMING
                         </span>
                       )}
                       {isYouTubeItem ? (

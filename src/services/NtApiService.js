@@ -1,35 +1,52 @@
 /**
  * NextBridge — NextToppers Real-Time Edge API Service
- * 
- * Fetches batches, subjects, chapters, lectures, and documents on demand
- * from our high-performance Cloudflare Edge Gateway (V8 isolates)
- * without requiring 24/7 background scrapers or monolithic 8MB database downloads.
+ *
+ * Fetches batches, subjects, chapters, lectures, live classes, and documents
+ * on demand, load-balanced across our 6 Cloudflare Edge Workers (adsbackend01 - adsbackend06).
  */
 
-const NT_GATEWAYS = [
-  'https://nextbridgeapi.adsbackend01.workers.dev',
-  'https://nextbridgeapi.adsbackend02.workers.dev',
-  'https://nextbridgeapi.adsbackend03.workers.dev',
-  'https://nextbridgeapi.adsbackend04.workers.dev',
-  'https://nextbridgeapi.adsbackend05.workers.dev',
-  'https://nextbridgeapi.adsbackend06.workers.dev',
-  'https://nextbridge-nt-gateway.adsbackend01.workers.dev'
-];
+import { getNextWorkerBase, getRotatedWorkers } from '../utils/workerPool';
 
-let activeNtGateway = NT_GATEWAYS[0];
-
-// In-memory cache for ultra-fast, zero-latency back/forward navigation within the session
 const folderCache = new Map();
-const pdfCache = new Map();
+const videoCache = new Map();
+
+async function fetchFromNtCluster(pathAndQuery, timeoutMs = 10000) {
+  const gateways = getRotatedWorkers();
+  let lastError = null;
+
+  for (const gw of gateways) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const url = `${gw}/nt${pathAndQuery}`;
+      const res = await fetch(url, { signal: controller.signal });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        throw new Error(`Gateway returned HTTP ${res.status}`);
+      }
+
+      const json = await res.json();
+      if (!json || !json.success) {
+        throw new Error(json?.error || json?.message || 'Gateway request failed');
+      }
+      return { json, gateway: gw };
+    } catch (err) {
+      lastError = err;
+      console.warn(`[NtApiService] Gateway ${gw} failed: ${err.message}. Retrying next worker...`);
+    }
+  }
+
+  throw lastError || new Error('All 6 NextToppers edge workers unreachable');
+}
 
 export const ntApiService = {
   get GATEWAY_URL() {
-    return activeNtGateway;
+    return getNextWorkerBase();
   },
 
   /**
    * Fetches folder content (subfolders + items) on demand.
-   * Cached in memory for the current session. Pass forceRefresh = true to bypass cache.
    */
   async getFolderContent(courseId, folderId = '0', forceRefresh = false) {
     if (!courseId) return { success: false, folders: [], items: [] };
@@ -39,155 +56,127 @@ export const ntApiService = {
       return folderCache.get(cacheKey);
     }
 
-    const gateways = [activeNtGateway, ...NT_GATEWAYS.filter(g => g !== activeNtGateway)];
-    let lastError = null;
+    const query = `/api/folder?courseId=${encodeURIComponent(courseId)}&folderId=${encodeURIComponent(folderId)}${forceRefresh ? '&refresh=1' : ''}`;
+    const { json } = await fetchFromNtCluster(query, 12000);
 
-    for (const gw of gateways) {
-      try {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-
-        // Try /nt/api/folder first, fallback to /api/folder
-        const endpoint = gw.includes('nextbridgeapi') ? `${gw}/nt/api/folder` : `${gw}/api/folder`;
-        const url = `${endpoint}?courseId=${encodeURIComponent(courseId)}&folderId=${encodeURIComponent(folderId)}${forceRefresh ? '&refresh=1' : ''}`;
-        
-        const res = await fetch(url, { signal: controller.signal });
-        clearTimeout(timer);
-
-        if (!res.ok) {
-          throw new Error(`Gateway returned HTTP ${res.status}`);
+    const result = {
+      success: true,
+      courseId: String(courseId),
+      folderId: String(folderId),
+      folders: (json.folders || []).map((f) => {
+        let itemCountText = 'Folder';
+        if (f.itemCount != null && f.itemCount > 0) {
+          itemCountText = `${f.itemCount} items`;
+        } else if (f.videoCount || f.pdfCount) {
+          const parts = [];
+          if (f.videoCount) parts.push(`${f.videoCount} ${f.videoCount === 1 ? 'vid' : 'vids'}`);
+          if (f.pdfCount) parts.push(`${f.pdfCount} ${f.pdfCount === 1 ? 'note' : 'notes'}`);
+          itemCountText = parts.join(' • ');
         }
 
-        const json = await res.json();
-        if (!json || !json.success) {
-          throw new Error(json?.error || 'Failed to load folder content');
-        }
-
-        // Stick to working gateway
-        activeNtGateway = gw;
-
-        // Format folders & items for NextBridge UI
-        const result = {
-          success: true,
+        return {
+          ...f,
+          id: String(f.id || f.folderId),
+          title: f.title || f.name || 'Untitled Folder',
+          isFolder: true,
           courseId: String(courseId),
-          folderId: String(folderId),
-          folders: (json.folders || []).map((f) => {
-            let itemCountText = 'Folder';
-            if (f.itemCount != null && f.itemCount > 0) {
-              itemCountText = `${f.itemCount} items`;
-            } else if (f.videoCount || f.pdfCount) {
-              const parts = [];
-              if (f.videoCount) parts.push(`${f.videoCount} ${f.videoCount === 1 ? 'vid' : 'vids'}`);
-              if (f.pdfCount) parts.push(`${f.pdfCount} ${f.pdfCount === 1 ? 'note' : 'notes'}`);
-              itemCountText = parts.join(' • ');
-            }
-
-            return {
-              ...f,
-              id: String(f.id || f.folderId),
-              title: f.title || f.name || 'Untitled Folder',
-              isFolder: true,
-              courseId: String(courseId),
-              folderId: String(f.id || f.folderId),
-              itemCount: itemCountText,
-            };
-          }),
-          items: (json.items || []).map((it) => ({
-            ...it,
-            id: String(it.id || it.entity_id),
-            title: it.title || it.name || 'Untitled Item',
-            isFolder: false,
-            courseId: String(courseId),
-            contentId: String(it.id || it.entity_id),
-            isDynamicNt: true,
-          })),
-          total: json.total || 0,
+          folderId: String(f.id || f.folderId),
+          itemCount: itemCountText,
         };
+      }),
+      items: (json.items || []).map((it) => ({
+        ...it,
+        id: String(it.id || it.entity_id),
+        title: it.title || it.name || 'Untitled Item',
+        isFolder: false,
+        courseId: String(courseId),
+        contentId: String(it.id || it.entity_id),
+        isDynamicNt: true,
+        isLive: Boolean(it.isLive || Number(it.liveStatus) === 1),
+      })),
+      total: json.total || 0,
+    };
 
-        folderCache.set(cacheKey, result);
-        return result;
-      } catch (err) {
-        lastError = err;
-        console.warn(`[NtApiService] Gateway ${gw} failed: ${err.message}. Retrying fallback...`);
-      }
-    }
-
-    console.error(`[NtApiService] All gateways failed for folder(${courseId}, ${folderId}):`, lastError);
-    throw lastError || new Error('All NextToppers gateways unreachable');
+    folderCache.set(cacheKey, result);
+    return result;
   },
 
   /**
-   * Resolves a PDF URL using the multi-tier self-healing edge pipeline.
-   * Returns the direct AWS CloudFront PDF link.
+   * Resolves a NextToppers video URL on demand when all-content omits hlsUrl/download_urls
+   * (e.g. live lectures or video_type=4 items).
    */
-  async resolvePdfUrl(itemOrId, courseId = null, shortCode = null) {
-    let contentId = typeof itemOrId === 'object' ? itemOrId.contentId || itemOrId.id : itemOrId;
-    let crsId = typeof itemOrId === 'object' ? itemOrId.courseId || itemOrId.course_id || courseId : courseId;
-    let sCode = typeof itemOrId === 'object' ? itemOrId.shortCode || itemOrId.short_code || shortCode : shortCode;
+  async resolveVideoUrl(itemOrId, courseId = null) {
+    const contentId = typeof itemOrId === 'object' ? (itemOrId.contentId || itemOrId.id) : itemOrId;
+    const crsId = typeof itemOrId === 'object' ? (itemOrId.courseId || itemOrId.course_id || courseId) : courseId;
+    if (!contentId || !crsId) return null;
 
-    // Check if item already has a direct CloudFront PDF link
+    const cacheKey = `vid_${crsId}_${contentId}`;
+    const isLiveHint = typeof itemOrId === 'object' && (itemOrId.isLive || Number(itemOrId.liveStatus) === 1);
+    if (!isLiveHint && videoCache.has(cacheKey)) {
+      return videoCache.get(cacheKey);
+    }
+
+    const query = `/api/resolve-video?contentId=${encodeURIComponent(contentId)}&courseId=${encodeURIComponent(crsId)}`;
+    const { json } = await fetchFromNtCluster(query, 12000);
+
+    if (!json.isLive && json.liveStatus !== 0 && json.liveStatus !== 1) {
+      videoCache.set(cacheKey, json);
+    }
+    return json;
+  },
+
+  /**
+   * Fetches currently live & upcoming classes for a NextToppers batch (or globally if courseId='0').
+   */
+  async getLiveClasses(courseId = '0') {
+    try {
+      const { json } = await fetchFromNtCluster(`/api/live?courseId=${encodeURIComponent(courseId || '0')}`, 10000);
+      return {
+        live: Array.isArray(json.live) ? json.live : [],
+        upcoming: Array.isArray(json.upcoming) ? json.upcoming : [],
+      };
+    } catch (_) {
+      return { live: [], upcoming: [] };
+    }
+  },
+
+  /**
+   * Resolves a PDF URL through the EduVibe-first worker pipeline.
+   */
+  async resolvePdfUrl(itemOrId, courseId = null) {
+    const contentId = typeof itemOrId === 'object' ? (itemOrId.contentId || itemOrId.id) : itemOrId;
+    const crsId = typeof itemOrId === 'object' ? (itemOrId.courseId || itemOrId.course_id || courseId) : courseId;
+
     if (typeof itemOrId === 'object' && itemOrId.url && itemOrId.url.includes('cloudfront.net') && itemOrId.url.toLowerCase().includes('.pdf')) {
       return itemOrId.url;
     }
 
-    // Extract short code from /dl/r/ URL if available
-    if (!sCode && typeof itemOrId === 'object' && itemOrId.url && itemOrId.url.includes('/dl/r/')) {
-      const match = itemOrId.url.match(/\/dl\/r\/([a-zA-Z0-9_-]+)/);
-      if (match) sCode = match[1];
+    if (!contentId || !crsId) {
+      throw new Error('Both contentId and courseId are required to resolve this PDF');
     }
 
-    const cacheKey = `pdf_${contentId}`;
-    if (pdfCache.has(cacheKey)) {
-      return pdfCache.get(cacheKey);
+    const params = new URLSearchParams({
+      contentId: String(contentId),
+      courseId: String(crsId),
+    });
+    const { json } = await fetchFromNtCluster(`/api/resolve-pdf?${params.toString()}`, 12000);
+    if (!json?.url) {
+      throw new Error(json?.error || json?.message || 'EduVibe did not return a PDF URL');
     }
-
-    const gateways = [activeNtGateway, ...NT_GATEWAYS.filter(g => g !== activeNtGateway)];
-
-    for (const gw of gateways) {
-      try {
-        const params = new URLSearchParams();
-        if (contentId) params.set('contentId', String(contentId));
-        if (crsId) params.set('courseId', String(crsId));
-        if (sCode) params.set('shortCode', String(sCode));
-
-        const endpoint = gw.includes('nextbridgeapi') ? `${gw}/nt/api/resolve-pdf` : `${gw}/api/resolve-pdf`;
-        const res = await fetch(`${endpoint}?${params.toString()}`);
-        if (!res.ok) {
-          throw new Error(`PDF resolver returned HTTP ${res.status}`);
-        }
-
-        const json = await res.json();
-        if (json && json.success && json.url) {
-          activeNtGateway = gw;
-          pdfCache.set(cacheKey, json.url);
-          return json.url;
-        }
-
-        throw new Error(json?.message || 'Failed to resolve direct PDF link');
-      } catch (err) {
-        console.warn(`[NtApiService] PDF resolve via ${gw} failed:`, err.message);
-      }
-    }
-
-    // Fallback to item's raw URL if available
-    return typeof itemOrId === 'object' ? itemOrId.url || '' : '';
+    return json.url;
   },
 
   /**
-   * Proxies any external URL via Cloudflare Worker's universal wildcard CORS proxy
+   * Proxies any external URL via a round-robin Cloudflare Worker CORS proxy.
    */
   toProxiedUrl(targetUrl) {
     if (!targetUrl) return '';
-    const endpoint = activeNtGateway.includes('nextbridgeapi') ? `${activeNtGateway}/nt/api/proxy` : `${activeNtGateway}/api/proxy`;
-    return `${endpoint}?url=${encodeURIComponent(targetUrl)}`;
+    return `${getNextWorkerBase()}/nt/api/proxy?url=${encodeURIComponent(targetUrl)}`;
   },
 
-  /**
-   * Clears in-memory session cache (e.g. on manual refresh or pull-to-refresh)
-   */
   clearCache() {
     folderCache.clear();
-    pdfCache.clear();
+    videoCache.clear();
   },
   clearCaches() {
     this.clearCache();

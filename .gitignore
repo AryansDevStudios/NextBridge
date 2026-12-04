@@ -27,3 +27,6 @@ shell_dist
 android/
 release/
 .wrangler/
+
+# Local Netlify folder
+.netlify

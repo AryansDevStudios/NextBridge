@@ -60,10 +60,15 @@ export default function Login({ onLogin }) {
   const [loading, setLoading]   = useState(false);
   const [lockedSecs, setLockedSecs] = useState(0);
 
-  // Poll countdown while locked
+  const locked = lockedSecs > 0;
+
+  // Poll countdown while locked (runs both on mount if already locked and when triggered by handleSubmit)
   useEffect(() => {
     const state = getLockoutState();
-    if (!isLockedOut(state)) return;
+    if (!isLockedOut(state)) {
+      if (lockedSecs > 0) setLockedSecs(0);
+      return;
+    }
     setLockedSecs(remainingLockoutSecs(state));
     const id = setInterval(() => {
       const s = getLockoutState();
@@ -75,7 +80,7 @@ export default function Login({ onLogin }) {
       }
     }, 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [locked]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -127,7 +132,6 @@ export default function Login({ onLogin }) {
     }
   };
 
-  const locked = lockedSecs > 0;
   const mins = Math.floor(lockedSecs / 60);
   const secs = lockedSecs % 60;
 

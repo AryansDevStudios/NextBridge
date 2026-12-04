@@ -812,12 +812,7 @@ class DownloadManagerService {
           console.warn('[DownloadManager] Dynamic PDF resolution error:', e);
         }
       } else if (item.isDynamicNt || item.needsResolve || (targetUrl || '').includes('/dl/r/') || (!targetUrl && (item.contentId || item.id))) {
-        try {
-          const resolved = await ntApiService.resolvePdfUrl(item);
-          if (resolved && !resolved.includes('/dl/r/')) targetUrl = resolved;
-        } catch (e) {
-          console.warn('[DownloadManager] Dynamic NT PDF resolution error:', e);
-        }
+        targetUrl = await ntApiService.resolvePdfUrl(item);
       }
       targetUrl = toProxiedPdfUrl(targetUrl);
 

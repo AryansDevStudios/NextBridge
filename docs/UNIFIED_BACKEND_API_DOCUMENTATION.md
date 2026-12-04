@@ -11,7 +11,7 @@
 
 The **NextBridge Unified Cloudflare Edge Gateway** is a high-performance, ultra-low-latency reverse proxy and edge computation engine built on Cloudflare Workers (V8 Isolates). It merges two previously disparate backend systems into a single unified deployment:
 
-1. **NextToppers (NT) Engine (`/nt/...`)**: Real-time folder exploration, live course sync, algorithmic HLS stream construction, automated Bearer token lifecycle management via Firebase RTDB, and a 3-tier fallback PDF resolver with WebCrypto AES-CBC decryption.
+1. **NextToppers (NT) Engine (`/nt/...`)**: Authenticated native NextToppers requests for folder and video data, with EduVibe as the fallback; PDF resolution uses EduVibe first and authenticated native NextToppers as fallback. The worker refreshes the native API Bearer token from the EduAuth Firestore document.
 2. **Physics Wallah (PW) Engine (`/pw/...`)**: 100% drop-in RPC compatibility for `POST /api/data`, multi-tier lecture URL resolution, dynamic MPD manifest rewriting with CloudFront signature injection, HTTP 206 Range-safe media segment streaming, ClearKey DRM extraction, and CORS-safe PDF resolution.
 
 ### Key Architectural Objectives
@@ -37,10 +37,10 @@ flowchart TD
         CORS["CORS Preflight (OPTIONS 204)"]
         
         subgraph NTEngine ["NextToppers Engine (/nt/...)"]
-            NTAuth["Token Cache & Firebase RTDB Sync"]
+            NTAuth["EduAuth Firestore Token Cache"]
             NTFolder["Folder & Chapter Explorer"]
-            NTPdf["3-Tier PDF Resolver"]
-            NTAES["WebCrypto AES Decryptor"]
+            NTPdf["EduVibe-First PDF Resolver"]
+            NTAES["WebCrypto AES Payload Decoder"]
         end
 
         subgraph PWEngine ["Physics Wallah Engine (/pw/...)"]
@@ -58,9 +58,8 @@ flowchart TD
 
     subgraph UpstreamServices ["Upstream Target Services"]
         NTServer["course.nexttoppers.com"]
-        FirebaseRTDB["Firebase Realtime Database"]
-        NextHope["nt.nexthope.site"]
-        EduVibe["eduvibe-2tkn.onrender.com"]
+        EduVibeAPI["api.eduvibe.cc.cd"]
+        FirebaseRTDB["Firebase Firestore (EduAuth)"]
         LearnxPW["www.learnxpw.site"]
         PWCloudFront["PW CloudFront CDN (d1d34p8vz63oiq...)"]
         PWStatic["static.pw.live (AWS S3)"]
@@ -80,11 +79,11 @@ flowchart TD
     Router -->|Legacy Fallback| PWEngine
     Router -->|Legacy Fallback| NTEngine
 
-    NTAuth <-->|Sync Student Token| FirebaseRTDB
-    NTFolder -->|Query Content| NTServer
-    NTPdf -->|Tier 1| NTServer
-    NTPdf -->|Tier 2| NextHope
-    NTPdf -->|Tier 3 Encrypted| EduVibe
+    NTAuth <-->|Refresh Bearer Token| FirebaseRTDB
+    NTFolder -->|Primary: POST all-content| NTServer
+    NTFolder -.->|Fallback| EduVibeAPI
+    NTPdf -->|Primary: GET video-details| EduVibeAPI
+    NTPdf -.->|Fallback: authenticated| NTServer
     NTAES -.->|Decrypt Payload| NTPdf
 
     PWRpc -->|Batch & Schedule Data| LearnxPW
@@ -150,19 +149,16 @@ flowchart TD
 
 The NextToppers Engine provides full programmatic access to NextToppers courses, folders, real-time sync, and PDF extraction.
 
-### 4.1 Token Acquisition & Firebase RTDB Sync (`getActiveAuthToken`)
-NextToppers endpoints require a dynamic student `Bearer` token. Because students renew tokens on login, hardcoded tokens expire quickly.
-- **In-Memory Cache**: The worker maintains a module-scoped cache `tokenCache = { token, userId, lastFetched }`.
-- **TTL Validation**: Cached tokens are valid for 30 minutes (`1800000 ms`).
-- **Live Sync**: When the cache expires or is empty, the worker queries Firebase Realtime Database at:
-  ```
-  GET https://nxttopperindexdb-default-rtdb.asia-southeast1.firebasedatabase.app/auth/student_token.json
-  ```
-- **Fallback**: If Firebase fails or returns empty, the worker falls back to the last known valid token in memory.
+### 4.1 EduAuth Firestore Token
+Native NextToppers requests use the current `access_token` from the EduAuth Firestore document. The worker caches it for 30 minutes and refreshes it once after an upstream `401`. It does not use a fixed student token or the legacy RTDB token fallback.
 
 ### 4.2 Content & Folder Explorer (`handleNtFolder`)
+Folder requests call the native endpoint first:
+```
+POST https://course.nexttoppers.com/course/all-content
+```
 - **Route**: `GET /nt/api/folder?courseId=<id>&folderId=<id>` (Alias: `/nt/api/content`)
-- **Upstream Target**: `https://course.nexttoppers.com/course/all-content`
+- **Fallback**: The same request is sent through `https://api.eduvibe.cc.cd/nt/course.nexttoppers.com/course/all-content` with `user_id: 0` if the native request fails.
 - **Zero Cache Guarantee**: NextToppers courses update continuously throughout the day. Content responses explicitly return:
   ```http
   Cache-Control: no-store, no-cache, must-revalidate, max-age=0
@@ -171,46 +167,31 @@ NextToppers endpoints require a dynamic student `Bearer` token. Because students
 - **Algorithmic HLS Stream Derivation (`deriveHlsStream`)**:
   When an upstream video item contains only direct MP4 download links (`item.downloadUrl`), the worker inspects the URL structure and algorithmically constructs high-bitrate adaptive HLS manifest URLs (`master.m3u8`), allowing modern video players to stream smoothly with adaptive bitrate (ABR) switching without downloading giant monolithic MP4s.
 
-### 4.3 3-Tier PDF Resolution Pipeline (`handleNtResolvePdf`)
-NextToppers secure PDFs are protected by dynamic CloudFront signatures, short expiration windows, and proprietary link generation. The gateway implements an automated multi-tier resolution fallback:
+### 4.3 PDF and Video Resolution
+PDF resolution calls EduVibe's `video-details` endpoint first, decodes its encrypted `data` payload, and returns the HTTPS `file_url`. If EduVibe fails or has no URL, the worker calls native NextToppers `course/content-details` with a refreshed EduAuth token.
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Client as App Client
     participant Worker as Unified Edge Gateway
+    participant EV as api.eduvibe.cc.cd
     participant NT as course.nexttoppers.com
-    participant NH as nt.nexthope.site
-    participant EV as eduvibe-2tkn.onrender.com (AES)
 
     Client->>Worker: GET /nt/api/resolve-pdf?contentId=X&courseId=Y
     
-    rect rgb(20, 30, 45)
-        Note over Worker,NT: Tier 1: Direct CloudFront Dynamic Link
-        Worker->>NT: POST /dl/dynamic-link { contentId, courseId }
-        alt Link Active & Resolves
-            NT-->>Worker: HTTP 200 { dynamicUrl: "https://...pdf" }
-            Worker-->>Client: HTTP 200 { success: true, pdfUrl: "https://...", tier: 1 }
-        end
-    end
-
-    rect rgb(35, 25, 45)
-        Note over Worker,NH: Tier 2: NextHope Edge Mirror Fallback
-        Worker->>NH: GET /api/content-details?id=X
-        alt Content Found
-            NH-->>Worker: HTTP 200 { data: { documentUrl: "https://..." } }
-            Worker-->>Client: HTTP 200 { success: true, pdfUrl: "https://...", tier: 2 }
-        end
-    end
-
-    rect rgb(45, 35, 20)
-        Note over Worker,EV: Tier 3: EduVibe Encrypted Fallback & WebCrypto AES
-        Worker->>EV: GET /nt/content/:contentId
-        EV-->>Worker: HTTP 200 { payload: "<base64_aes_data>" }
+    Worker->>EV: GET /nt/video-details?content_id=X&course_id=Y
+    alt EduVibe returns a PDF URL
+        EV-->>Worker: HTTP 200 { data: "<base64_aes_data>" }
         Worker->>Worker: decryptEduVibePayload(AES-CBC 128-bit)
-        Worker-->>Client: HTTP 200 { success: true, pdfUrl: "<decrypted_url>", tier: 3 }
+    else EduVibe fails or has no URL
+        Worker->>NT: GET /course/content-details (Bearer token)
+        NT-->>Worker: HTTP 200 { data: { file_url: "https://...pdf" } }
     end
+    Worker-->>Client: HTTP 200 { success: true, url: "<PDF URL>" }
 ```
+
+Video resolution queries authenticated native `course/content-details` first and uses EduVibe's `video-details` endpoint if the native request fails or contains no playable URL.
 
 #### EduVibe WebCrypto Decryption Internals
 - **Algorithm**: `AES-CBC`
@@ -413,8 +394,8 @@ Returns runtime diagnostics, edge location, and subsystem status.
     "modules": {
       "nexttoppers": {
         "prefix": "/nt",
-        "tokenActive": true,
-        "upstream": "https://course.nexttoppers.com/course/all-content"
+        "upstream": "https://course.nexttoppers.com/course/all-content",
+        "fallback": "https://api.eduvibe.cc.cd/nt/course.nexttoppers.com/course/all-content"
       },
       "physicswallah": {
         "prefix": "/pw",
@@ -438,7 +419,7 @@ Returns real-time content of a course folder or subject chapter.
 - **Response**: Array of folder and video/PDF content nodes with auto-derived HLS streams.
 
 #### `GET /nt/api/resolve-pdf`
-Resolves secure NextToppers PDFs through the 3-tier cascade.
+Resolves a NextToppers PDF URL using EduVibe's `video-details` endpoint.
 - **Query Parameters**:
   - `contentId` (string, required): Content item ID.
   - `courseId` (string, required): Course ID.
@@ -446,9 +427,10 @@ Resolves secure NextToppers PDFs through the 3-tier cascade.
   ```json
   {
     "success": true,
-    "pdfUrl": "https://corsproxy-bppd.onrender.com/proxy?url=https%3A%2F%2Fd3cx...cloudfront.net%2Fnotes.pdf",
-    "tier": 1,
-    "contentId": "664c12345"
+    "contentId": "35048",
+    "courseId": "264",
+    "url": "https://dylnd2lqy6eys.cloudfront.net/...",
+    "source": "eduvibe"
   }
   ```
 

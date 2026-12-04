@@ -37,21 +37,26 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
 // ─── NEXTTOPPERS (NT) ENGINE CONFIGURATION ────────────────────────────────────
 
 const NEXTTOPPERS_API = 'https://course.nexttoppers.com/course/all-content';
-const DYNAMIC_LINK_API = 'https://course.nexttoppers.com/dl/dynamic-link';
+const CONTENT_DETAILS_API = 'https://course.nexttoppers.com/course/content-details';
+const NT_CLASSES_API = 'https://course.nexttoppers.com/course/classes';
+const NT_HOME_API = 'https://home.nexttoppers.com/home/content';
+const EDUVIBE_API_BASE = 'https://api.eduvibe.cc.cd/nt';
+const EDUVIBE_SITE = 'https://nt.eduvibe.cc.cd';
+const EDUVIBE_ALL_CONTENT_API = `${EDUVIBE_API_BASE}/course.nexttoppers.com/course/all-content`;
+const EDUVIBE_VIDEO_DETAILS_API = `${EDUVIBE_API_BASE}/video-details`;
+const EDUVIBE_CLASSES_API = `${EDUVIBE_API_BASE}/course.nexttoppers.com/course/classes`;
+const EDUVIBE_HOME_API = `${EDUVIBE_API_BASE}/home.nexttoppers.com/home/content`;
 const FIREBASE_DB_URL = 'https://nxttopperindexdb-default-rtdb.asia-southeast1.firebasedatabase.app';
-const NEXTHOPE_API = 'https://nt.nexthope.site/api/content-details';
 
-// EduVibe AES Fallback Keys
-const EDUVIBE_BASE = 'https://eduvibe-2tkn.onrender.com/nt';
+const EDUAUTH_FIRESTORE_URL =
+  'https://firestore.googleapis.com/v1/projects/eduauth-sync/databases/(default)/documents/edu_auth_sync/nexttoppers';
+const EDUAUTH_TOKEN_TTL_MS = 30 * 60 * 1000;
+const tokenCache = { token: '', userId: '0', lastFetched: 0 };
+let tokenRefreshPromise = null;
+
+// EduVibe video-details responses contain an encrypted data payload.
 const EDUVIBE_AES_KEY = 'Ch@tS3cr3tK3y!16';
 const EDUVIBE_AES_IV = 'Ch@tIV#16Bytes!!';
-
-// In-Worker memory cache for student Bearer token (refreshed every 30 minutes)
-let tokenCache = {
-  token: '',
-  userId: '1559161',
-  lastFetched: 0,
-};
 
 // ─── PHYSICS WALLAH (PW) ENGINE CONFIGURATION ─────────────────────────────────
 
@@ -144,7 +149,6 @@ export default {
     try {
       // 2. Health & Status
       if (pathname === '/' || pathname === '/health') {
-        const auth = await getActiveAuthToken();
         return jsonResponse({
           status: 'ok',
           service: 'NextBridge Unified Edge Gateway',
@@ -153,8 +157,8 @@ export default {
           modules: {
             nexttoppers: {
               prefix: '/nt',
-              tokenActive: Boolean(auth.token),
-              upstream: NEXTTOPPERS_API
+              upstream: NEXTTOPPERS_API,
+              fallback: EDUVIBE_ALL_CONTENT_API,
             },
             physicswallah: {
               prefix: '/pw',
@@ -215,12 +219,22 @@ export default {
 
       // NT Folder Exploration
       if (pathname === '/api/folder' || pathname === '/api/content') {
-        return handleNtFolder(url, request, env, ctx);
+        return handleNtFolder(url);
       }
 
       // NT PDF Resolver
       if (pathname === '/api/resolve-pdf') {
-        return handleNtResolvePdf(url, request, env, ctx);
+        return handleNtResolvePdf(url);
+      }
+
+      // NT Video Resolver (for hlsUrl: null / live lectures)
+      if (pathname === '/api/resolve-video') {
+        return handleNtResolveVideo(url, request, env, ctx);
+      }
+
+      // NT Live & Upcoming Classes
+      if (pathname === '/api/live') {
+        return handleNtLive(url, request, env, ctx);
       }
 
       // Universal Wildcard CORS Proxy
@@ -239,21 +253,29 @@ export default {
 
 async function routeNt(subPath, url, request, env, ctx) {
   if (subPath === '/' || subPath === '/health') {
-    const auth = await getActiveAuthToken();
     return jsonResponse({
       status: 'ok',
       service: 'NextBridge NextToppers Module',
       region: request.cf?.colo || 'EDGE',
-      tokenActive: Boolean(auth.token),
+      upstream: NEXTTOPPERS_API,
+      fallback: EDUVIBE_ALL_CONTENT_API,
     });
   }
 
   if (subPath === '/api/folder' || subPath === '/api/content') {
-    return handleNtFolder(url, request, env, ctx);
+    return handleNtFolder(url);
   }
 
   if (subPath === '/api/resolve-pdf') {
-    return handleNtResolvePdf(url, request, env, ctx);
+    return handleNtResolvePdf(url);
+  }
+
+  if (subPath === '/api/resolve-video') {
+    return handleNtResolveVideo(url, request, env, ctx);
+  }
+
+  if (subPath === '/api/live') {
+    return handleNtLive(url, request, env, ctx);
   }
 
   if (subPath === '/api/proxy') {
@@ -312,7 +334,7 @@ async function routePw(subPath, url, request, env, ctx, prefix = '/pw') {
 
 // ─── NEXTTOPPERS HANDLERS ─────────────────────────────────────────────────────
 
-async function handleNtFolder(url, request, env, ctx) {
+async function handleNtFolder(url) {
   const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id');
   const folderId = url.searchParams.get('folderId') || url.searchParams.get('folder_id') || '0';
   const parentCourseId = url.searchParams.get('parentCourseId') || '0';
@@ -324,22 +346,6 @@ async function handleNtFolder(url, request, env, ctx) {
   }
 
   try {
-    const auth = await getActiveAuthToken();
-    const headers = {
-      'Content-Type': 'application/json',
-      'app_id': '1770981347',
-      'platform': '3',
-      'version': '1',
-      'extra_value': 'NEXT400',
-    };
-
-    if (auth.token) {
-      headers['authorization'] = `Bearer ${auth.token}`;
-      headers['user_id'] = String(auth.userId);
-    } else {
-      headers['user_id'] = '0';
-    }
-
     const payload = {
       course_id: String(courseId),
       folder_id: String(folderId),
@@ -350,17 +356,11 @@ async function handleNtFolder(url, request, env, ctx) {
       is_free: '',
     };
 
-    const originRes = await fetch(NEXTTOPPERS_API, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-
-    if (!originRes.ok) {
-      return jsonResponse({ success: false, error: `NextToppers HTTP ${originRes.status}` }, originRes.status);
-    }
-
-    const data = await originRes.json();
+    const { data, source } = await fetchNtJsonWithEduVibeFallback(
+      NEXTTOPPERS_API,
+      EDUVIBE_ALL_CONTENT_API,
+      payload
+    );
     const rawItems = Array.isArray(data?.data) ? data.data : [];
 
     const folders = [];
@@ -431,13 +431,15 @@ async function handleNtFolder(url, request, env, ctx) {
             } catch (_) {}
           }
 
+          const thumbUrl = dataObj.thumbnail || '';
           const isYouTube =
             primaryUrl.includes('youtube.com') ||
             primaryUrl.includes('youtu.be') ||
-            dataObj.video_type === 2;
+            dataObj.video_type === 2 ||
+            (!primaryUrl && thumbUrl.includes('ytimg.com/vi/'));
 
           if (isYouTube) {
-            const m = primaryUrl.match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
+            const m = (primaryUrl || thumbUrl).match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
             const ytId = m ? m[1] : null;
             primaryUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : primaryUrl;
           } else {
@@ -449,6 +451,7 @@ async function handleNtFolder(url, request, env, ctx) {
             primaryUrl = bestMp4 || resolvedHlsUrl || primaryUrl;
           }
 
+          const liveStatus = dataObj.live_status != null ? Number(dataObj.live_status) : null;
           items.push({
             id: itemId,
             title,
@@ -457,50 +460,18 @@ async function handleNtFolder(url, request, env, ctx) {
             hlsUrl: resolvedHlsUrl,
             downloadUrls: parsedDownloadUrls,
             thumbnail: dataObj.thumbnail || null,
-            duration: dataObj.duration || 0,
+            duration: Number(dataObj.duration || 0),
             courseId,
             isLocked: dataObj.is_locked ?? 0,
+            videoType: Number(dataObj.video_type ?? 0),
+            liveStatus,
+            liveFrom: dataObj.live_from || null,
+            liveTo: dataObj.live_to || null,
+            isLive: liveStatus === 1,
+            needsVideoResolve: !primaryUrl && !resolvedHlsUrl,
           });
         }
       }
-    }
-
-    // Parallel pre-resolution for any PDFs lacking direct CloudFront URL via Firebase flat index
-    const unmappedPdfs = items.filter((it) => it.type === 'pdf' && (!it.rawFileUrl || !it.rawFileUrl.toLowerCase().includes('.pdf')));
-    if (unmappedPdfs.length > 0) {
-      await Promise.all(
-        unmappedPdfs.map(async (pdfItem) => {
-          try {
-            const fbRes = await fetch(`${FIREBASE_DB_URL}/pdf_index/${encodeURIComponent(pdfItem.contentId)}.json`);
-            if (fbRes.ok) {
-              const directUrl = await fbRes.json();
-              if (directUrl && typeof directUrl === 'string' && directUrl.includes('cloudfront.net')) {
-                pdfItem.url = directUrl;
-                pdfItem.rawFileUrl = directUrl;
-                pdfItem.needsResolve = false;
-                pdfItem.source = 'firebase_index';
-              }
-            }
-
-            if (!pdfItem.rawFileUrl || !pdfItem.rawFileUrl.toLowerCase().includes('.pdf')) {
-              const nhUrl = await resolveNextHopeContent(pdfItem.contentId, courseId);
-              if (nhUrl) {
-                pdfItem.url = nhUrl;
-                pdfItem.rawFileUrl = nhUrl;
-                pdfItem.needsResolve = false;
-                pdfItem.source = 'nexthope_edge';
-                ctx.waitUntil(
-                  fetch(`${FIREBASE_DB_URL}/pdf_index/${encodeURIComponent(pdfItem.contentId)}.json`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(nhUrl),
-                  }).catch(() => {})
-                );
-              }
-            }
-          } catch (_) {}
-        })
-      );
     }
 
     const resultPayload = {
@@ -510,6 +481,7 @@ async function handleNtFolder(url, request, env, ctx) {
       folders,
       items,
       total: folders.length + items.length,
+      source,
       timestamp: Date.now(),
     };
 
@@ -527,116 +499,248 @@ async function handleNtFolder(url, request, env, ctx) {
   }
 }
 
-async function handleNtResolvePdf(url, request, env, ctx) {
-  const shortCode = url.searchParams.get('shortCode') || url.searchParams.get('code');
+async function handleNtResolvePdf(url) {
   const contentId = url.searchParams.get('contentId') || url.searchParams.get('content_id') || url.searchParams.get('id');
   const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id');
 
-  if (!contentId && !shortCode) {
-    return jsonResponse({ error: 'Missing parameters. Provide ?contentId=&courseId= or ?shortCode=' }, 400);
+  if (!contentId || !courseId) {
+    return jsonResponse({ success: false, error: 'Both contentId and courseId are required' }, 400);
   }
 
-  const cacheKey = new Request(url.toString(), request);
-  const cache = caches.default;
-  let cachedResponse = await cache.match(cacheKey);
-  if (cachedResponse) {
-    const res = new Response(cachedResponse.body, cachedResponse);
-    res.headers.set('X-Edge-Cache', 'HIT');
-    return res;
-  }
+  let upstreamErrors = [];
+  const pdfSources = [
+    { source: 'eduvibe', fetch: () => fetchEduVibeContentObj(contentId, courseId) },
+    { source: 'nexttoppers', fetch: () => fetchNativeContentObj(contentId, courseId) },
+  ];
 
-  let resolvedUrl = null;
-  let source = 'none';
-
-  // Tier 1: Firebase RTDB flat index
-  if (contentId) {
+  for (const pdfSource of pdfSources) {
     try {
-      const fbRes = await fetch(`${FIREBASE_DB_URL}/pdf_index/${encodeURIComponent(contentId)}.json`);
-      if (fbRes.ok) {
-        const fbUrl = await fbRes.json();
-        if (fbUrl && typeof fbUrl === 'string' && fbUrl.includes('cloudfront.net') && fbUrl.toLowerCase().includes('.pdf')) {
-          resolvedUrl = fbUrl;
-          source = 'firebase_index';
-        }
+      const details = await pdfSource.fetch();
+      const directUrl = details?.file_url || details?.download_url || details?.url || '';
+      if (!directUrl) {
+        throw new Error(`${pdfSource.source} returned no PDF URL`);
       }
-    } catch (_) {}
-  }
 
-  // Tier 2: Dynamic link
-  if (!resolvedUrl && shortCode) {
-    try {
-      const auth = await getActiveAuthToken();
-      const headers = {
-        'Content-Type': 'application/json',
-        'app_id': '1770981347',
-        'platform': '3',
-        'version': '1',
-        'extra_value': 'NEXT400',
-      };
-      if (auth.token) headers['authorization'] = `Bearer ${auth.token}`;
-
-      const dlRes = await fetch(DYNAMIC_LINK_API, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ link: shortCode }),
-      });
-
-      if (dlRes.ok) {
-        const dlData = await dlRes.json();
-        const extracted = dlData?.data?.url || dlData?.data?.file_url;
-        if (extracted && extracted.includes('cloudfront.net') && extracted.toLowerCase().includes('.pdf')) {
-          resolvedUrl = extracted;
-          source = 'dynamic_link';
-        }
+      const pdfUrl = new URL(directUrl);
+      if (pdfUrl.protocol !== 'https:') {
+        throw new Error(`${pdfSource.source} returned a non-HTTPS PDF URL`);
       }
-    } catch (_) {}
-  }
 
-  // Tier 3: NextHope Edge Gateway
-  if (!resolvedUrl && contentId && courseId) {
-    const nhUrl = await resolveNextHopeContent(contentId, courseId);
-    if (nhUrl) {
-      resolvedUrl = nhUrl;
-      source = 'nexthope_edge';
+      return jsonResponse({
+        success: true,
+        contentId,
+        courseId,
+        url: pdfUrl.toString(),
+        source: pdfSource.source,
+        timestamp: Date.now(),
+      }, 200, { 'Cache-Control': 'no-store' });
+    } catch (err) {
+      upstreamErrors.push(`${pdfSource.source}: ${err.message}`);
     }
   }
 
-  // Tier 4: EduVibe AES Decryptor
-  if (!resolvedUrl && contentId && courseId) {
+  return jsonResponse({
+    success: false,
+    error: `PDF resolution failed. ${upstreamErrors.join('; ')}`,
+  }, 502);
+}
+
+/**
+ * Resolves NextToppers video URLs on demand (fixes video_type: 4 / live lectures where all-content omits download_urls)
+ */
+async function handleNtResolveVideo(url, request, env, ctx) {
+  const contentId = url.searchParams.get('contentId') || url.searchParams.get('content_id');
+  const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id');
+
+  if (!contentId || !courseId) {
+    return jsonResponse({ success: false, message: 'Missing contentId or courseId parameter' }, 400);
+  }
+
+  let details;
+  let source;
+  let nativeError;
+  try {
+    details = await fetchNativeContentObj(contentId, courseId);
+    if (!details.file_url && !details.video_url && !details.url && !details.download_urls) {
+      throw new Error('NextToppers returned no video URL');
+    }
+    source = 'nexttoppers';
+  } catch (err) {
+    nativeError = err;
     try {
-      const evUrl = await resolveEduVibeContent(contentId, courseId);
-      if (evUrl && evUrl.includes('cloudfront.net')) {
-        resolvedUrl = evUrl;
-        source = 'eduvibe_aes';
+      details = await fetchEduVibeContentObj(contentId, courseId);
+      if (!details.file_url && !details.video_url && !details.url && !details.download_urls) {
+        throw new Error('EduVibe returned no video URL');
       }
-    } catch (_) {}
+      source = 'eduvibe';
+    } catch (fallbackError) {
+      return jsonResponse({
+        success: false,
+        message: `Video resolution failed. NextToppers: ${nativeError.message}; EduVibe: ${fallbackError.message}`,
+      }, 502);
+    }
   }
 
-  if (resolvedUrl) {
-    const payload = {
-      success: true,
-      contentId,
-      courseId,
-      url: resolvedUrl,
-      source,
-      timestamp: Date.now(),
+  let rawUrl = String(details.file_url || details.video_url || details.url || '').trim();
+  const thumbUrl = String(details.thumbnail || '').trim();
+  const liveStatus = details.live_status != null ? Number(details.live_status) : null;
+  const isLive = liveStatus === 1;
+
+  // Normalize bare 11-char YouTube IDs or thumbnails
+  let ytId = null;
+  if (/^[a-zA-Z0-9_-]{11}$/.test(rawUrl)) {
+    ytId = rawUrl;
+  } else {
+    const m = (rawUrl || thumbUrl).match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
+    if (m && (rawUrl.includes('youtube.com') || rawUrl.includes('youtu.be') || Number(details.video_type) === 1 || Number(details.video_type) === 2 || !rawUrl)) {
+      ytId = m[1];
+    }
+  }
+
+  let hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(details, rawUrl);
+  let finalUrl = ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || rawUrl);
+
+  if (!finalUrl) {
+    return jsonResponse({ success: false, message: 'Video stream URL not yet published' }, 404);
+  }
+
+  const payload = {
+    success: true,
+    contentId: String(contentId),
+    courseId: String(courseId),
+    url: finalUrl,
+    hlsUrl: hlsUrl || null,
+    isYouTube: Boolean(ytId),
+    ytId,
+    isLive,
+    liveStatus,
+    liveFrom: details.live_from || null,
+    liveTo: details.live_to || null,
+    videoType: Number(details.video_type ?? 0),
+    duration: Number(details.duration || 0),
+    thumbnail: thumbUrl || null,
+    source,
+    timestamp: Date.now(),
+  };
+
+  return jsonResponse(payload, 200, {
+    'Cache-Control': (liveStatus === 0 || liveStatus === 1) ? 'no-store, no-cache' : 'public, max-age=3600',
+  });
+}
+
+/**
+ * Queries live (type=1) and upcoming (type=0) classes for NextToppers
+ */
+async function handleNtLive(url) {
+  const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id') || '0';
+
+  const mapLiveItem = (raw, fallbackStatus) => {
+    const id = String(raw.video_id || raw.content_id || raw.id || '');
+    const cId = String(raw.course_id || courseId || '0');
+    const rawUrl = String(raw.file_url || raw.video_url || raw.url || '').trim();
+    const thumb = String(raw.thumbnail || '').trim();
+    const isYtBare = /^[a-zA-Z0-9_-]{11}$/.test(rawUrl);
+    const ytMatch = (rawUrl || thumb).match(/(?:v=|\/vi\/|youtu\.be\/|\/v\/)([a-zA-Z0-9_-]{11})/);
+    const ytId = isYtBare ? rawUrl : (ytMatch && (rawUrl.includes('youtube') || rawUrl.includes('youtu.be') || !rawUrl) ? ytMatch[1] : null);
+    const hlsUrl = rawUrl.includes('.m3u8') ? rawUrl : deriveHlsStream(raw, rawUrl);
+    const liveStatus = raw.live_status != null ? Number(raw.live_status) : fallbackStatus;
+
+    return {
+      id,
+      contentId: id,
+      courseId: cId,
+      title: (raw.title || 'Live Class').trim(),
+      type: 'video',
+      url: ytId ? `https://www.youtube.com/watch?v=${ytId}` : (hlsUrl || rawUrl),
+      hlsUrl: hlsUrl || null,
+      thumbnail: thumb || null,
+      duration: Number(raw.duration || 0),
+      liveStatus,
+      isLive: liveStatus === 1,
+      liveFrom: raw.live_from || null,
+      liveTo: raw.live_to || null,
+      isDynamicNt: true,
+      needsVideoResolve: !ytId && !hlsUrl && !rawUrl,
     };
+  };
 
-    const res = new Response(JSON.stringify(payload), {
-      status: 200,
-      headers: {
-        ...CORS_HEADERS,
-        'Content-Type': 'application/json',
-        'Cache-Control': 'public, max-age=86400, s-maxage=604800, immutable',
-        'X-Edge-Cache': 'MISS',
-      },
-    });
+  try {
+    const [liveRes, upRes, homeRes] = await Promise.all([
+      fetchNtJsonWithEduVibeFallback(
+        NT_CLASSES_API,
+        EDUVIBE_CLASSES_API,
+        { course_id: String(courseId), type: '1', page: '1', limit: '20' }
+      ),
+      fetchNtJsonWithEduVibeFallback(
+        NT_CLASSES_API,
+        EDUVIBE_CLASSES_API,
+        { course_id: String(courseId), type: '0', page: '1', limit: '20' }
+      ),
+      fetchNtJsonWithEduVibeFallback(
+        NT_HOME_API,
+        EDUVIBE_HOME_API,
+        { page: '1', limit: '30' }
+      ),
+    ]);
 
-    ctx.waitUntil(cache.put(cacheKey, res.clone()));
-    return res;
+    const liveList = [];
+    const upcomingList = [];
+    const seenLive = new Set();
+    const seenUp = new Set();
+
+    if (liveRes?.data) {
+      const arr = Array.isArray(liveRes.data.data) ? liveRes.data.data : [];
+      for (const item of arr) {
+        const mapped = mapLiveItem(item, 1);
+        if (mapped.id && !seenLive.has(mapped.id)) {
+          seenLive.add(mapped.id);
+          liveList.push(mapped);
+        }
+      }
+    }
+
+    if (upRes?.data) {
+      const arr = Array.isArray(upRes.data.data) ? upRes.data.data : [];
+      for (const item of arr) {
+        const mapped = mapLiveItem(item, 0);
+        if (mapped.id && !seenUp.has(mapped.id)) {
+          seenUp.add(mapped.id);
+          upcomingList.push(mapped);
+        }
+      }
+    }
+
+    if (homeRes?.data) {
+      const liveSection = Array.isArray(homeRes.data.data)
+        ? homeRes.data.data.find((s) => s?.layout_type === 'layout_live_class')
+        : null;
+      const arr = Array.isArray(liveSection?.list) ? liveSection.list : [];
+      for (const item of arr) {
+        const mapped = mapLiveItem(item, 1);
+        if (mapped.id && (!courseId || courseId === '0' || mapped.courseId === String(courseId))) {
+          if (mapped.liveStatus === 0) {
+            if (!seenUp.has(mapped.id)) {
+              seenUp.add(mapped.id);
+              upcomingList.push(mapped);
+            }
+          } else if (!seenLive.has(mapped.id)) {
+            seenLive.add(mapped.id);
+            liveList.push(mapped);
+          }
+        }
+      }
+    }
+
+    return jsonResponse({
+      success: true,
+      courseId: String(courseId),
+      live: liveList,
+      upcoming: upcomingList,
+      timestamp: Date.now(),
+    }, 200, { 'Cache-Control': 'no-store, no-cache' });
+  } catch (err) {
+    return jsonResponse({ success: false, live: [], upcoming: [], error: err.message }, 502);
   }
-
-  return jsonResponse({ success: false, message: 'Could not resolve direct PDF URL' }, 404);
 }
 
 // ─── PHYSICS WALLAH (PW) HANDLERS ─────────────────────────────────────────────
@@ -1196,6 +1300,22 @@ async function handleParchamVid(params, request, prefix = '', env = null, ctx = 
     } catch (_) {}
   }
 
+  // Preserve HLS / live streams (.m3u8) instead of forcing DASH MPD
+  if (rawUrl.includes('.m3u8')) {
+    const hlsDirect = signedQuery && !rawUrl.includes('Signature=') ? `${rawUrl}${signedQuery}` : rawUrl;
+    return jsonResponse({
+      success: true,
+      data: {
+        kind: 'hls',
+        url: hlsDirect,
+        clearKeys: null,
+        isLive: Boolean(videoInfo.isLive || rawUrl.toLowerCase().includes('live')),
+        poster: '',
+        drmDetails: null
+      }
+    });
+  }
+
   // Build the Smart Direct-CloudFront Manifest URL
   const sigParam = signedQuery ? encodeURIComponent(signedQuery.replace(/^\?/, '')) : '';
   const manifestPath = `/manifest/${folder}/master.mpd?sig=${sigParam}&host=${encodeURIComponent(host)}`;
@@ -1458,24 +1578,128 @@ async function handleUniversalProxy(url, request) {
 
 // ─── HELPER FUNCTIONS ─────────────────────────────────────────────────────────
 
-async function getActiveAuthToken() {
+async function getActiveAuthToken(forceRefresh = false) {
   const now = Date.now();
-  if (tokenCache.token && now - tokenCache.lastFetched < 30 * 60 * 1000) {
+  if (!forceRefresh && tokenCache.token && now - tokenCache.lastFetched < EDUAUTH_TOKEN_TTL_MS) {
     return tokenCache;
   }
-  try {
-    const res = await fetch(`${FIREBASE_DB_URL}/config.json`);
-    if (res.ok) {
-      const cfg = await res.json();
-      const token = cfg?.bearer_token_10 || cfg?.bearer_token || '';
-      if (token) {
-        tokenCache.token = token;
-        tokenCache.userId = '1559161';
-        tokenCache.lastFetched = now;
+
+  if (!tokenRefreshPromise) {
+    tokenRefreshPromise = (async () => {
+      const response = await fetch(EDUAUTH_FIRESTORE_URL, {
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) {
+        throw new Error(`EduAuth Firestore returned HTTP ${response.status}`);
       }
+
+      const document = await response.json();
+      const fields = document?.fields || {};
+      const cookieValues = fields.cookies?.arrayValue?.values || [];
+      const accessToken = cookieValues
+        .map((cookie) => cookie?.mapValue?.fields || {})
+        .find((cookie) => cookie.name?.stringValue === 'access_token')
+        ?.value?.stringValue || fields.access_token?.stringValue || '';
+      if (!accessToken) {
+        throw new Error('EduAuth Firestore document has no access_token');
+      }
+
+      let userId = '0';
+      const credRaw = fields.localStorage?.mapValue?.fields?.cred?.stringValue || '';
+      if (credRaw) {
+        try {
+          const cred = JSON.parse(credRaw);
+          userId = String(cred.id || cred.user_id || userId);
+        } catch {
+          userId = '0';
+        }
+      }
+
+      tokenCache.token = accessToken;
+      tokenCache.userId = userId;
+      tokenCache.lastFetched = Date.now();
+      return tokenCache;
+    })();
+  }
+
+  try {
+    return await tokenRefreshPromise;
+  } finally {
+    tokenRefreshPromise = null;
+  }
+}
+
+async function fetchNativeNtApi(url, options = {}) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const auth = await getActiveAuthToken(attempt > 0);
+    const headers = new Headers(options.headers || {});
+    headers.set('Accept', 'application/json, text/plain, */*');
+    headers.set('app_id', '1770981347');
+    headers.set('platform', '3');
+    headers.set('version', '1');
+    headers.set('extra_value', 'NEXT400');
+    headers.set('user_id', String(auth.userId || '0'));
+    headers.set('authorization', `Bearer ${auth.token}`);
+    const response = await fetch(url, { ...options, headers });
+    if (response.status === 401 && attempt === 0) {
+      tokenCache.lastFetched = 0;
+      continue;
     }
-  } catch (_) {}
-  return tokenCache;
+    return response;
+  }
+  throw new Error('NextToppers authorization failed after token refresh');
+}
+
+async function readNtApiJson(response, provider) {
+  if (!response.ok) {
+    throw new Error(`${provider} returned HTTP ${response.status}`);
+  }
+  const json = await response.json();
+  if (!json || json.success === false || Number(json.responseCode) >= 400) {
+    throw new Error(json?.message || `${provider} returned an unsuccessful response`);
+  }
+  return json;
+}
+
+async function fetchNtJsonWithEduVibeFallback(nativeUrl, eduVibeUrl, payload) {
+  let nativeError;
+  const body = JSON.stringify(payload);
+  const postOptions = {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+  };
+
+  try {
+    const response = await fetchNativeNtApi(nativeUrl, postOptions);
+    return {
+      data: await readNtApiJson(response, 'NextToppers'),
+      source: 'nexttoppers',
+    };
+  } catch (err) {
+    nativeError = err;
+  }
+
+  try {
+    const headers = new Headers(postOptions.headers);
+    headers.set('Accept', 'application/json, text/plain, */*');
+    headers.set('app_id', '1770981347');
+    headers.set('platform', '3');
+    headers.set('version', '1');
+    headers.set('user_id', '0');
+    headers.set('Origin', EDUVIBE_SITE);
+    headers.set('Referer', `${EDUVIBE_SITE}/`);
+    const response = await fetch(eduVibeUrl, {
+      ...postOptions,
+      headers,
+    });
+    return {
+      data: await readNtApiJson(response, 'EduVibe'),
+      source: 'eduvibe',
+    };
+  } catch (fallbackError) {
+    throw new Error(`NextToppers failed: ${nativeError.message}; EduVibe fallback failed: ${fallbackError.message}`);
+  }
 }
 
 function deriveHlsStream(dataObj, fallbackUrl) {
@@ -1526,37 +1750,53 @@ function deriveHlsStream(dataObj, fallbackUrl) {
   return null;
 }
 
-async function resolveNextHopeContent(contentId, courseId) {
-  if (!contentId || !courseId) return null;
-  try {
-    const url = `${NEXTHOPE_API}?courseId=${encodeURIComponent(courseId)}&contentId=${encodeURIComponent(contentId)}`;
-    const res = await fetch(url, { headers: { 'User-Agent': UA } });
-    if (!res.ok) return null;
-    const json = await res.json();
-    if (json?.success && json.decryptedData?.file_url?.includes('cloudfront.net')) {
-      return json.decryptedData.file_url;
+async function parseContentDetailsResponse(res) {
+  if (!res.ok) {
+    throw new Error(`Content-details returned HTTP ${res.status}`);
+  }
+
+  const json = await res.json();
+  const data = json?.data ?? json;
+  if (data && typeof data === 'object') return data;
+  if (typeof data === 'string') {
+    try {
+      return JSON.parse(data);
+    } catch {
+      const decrypted = await decryptEduVibePayload(data);
+      if (decrypted) return decrypted;
     }
-  } catch (_) {}
-  return null;
+  }
+  throw new Error('Content-details response did not contain usable data');
 }
 
-async function resolveEduVibeContent(contentId, courseId) {
-  if (!contentId || !courseId) return null;
-  try {
-    const url = `${EDUVIBE_BASE}/video-details?content_id=${encodeURIComponent(contentId)}&course_id=${encodeURIComponent(courseId)}`;
-    const res = await fetch(url, { headers: { 'User-Agent': UA } });
-    if (!res.ok) return null;
-    const json = await res.json();
-    if (json && json.data) {
-      if (typeof json.data === 'string') {
-        const decrypted = await decryptEduVibePayload(json.data);
-        return decrypted?.file_url || null;
-      } else if (typeof json.data === 'object') {
-        return json.data?.file_url || null;
-      }
+async function fetchNativeContentObj(contentId, courseId) {
+  if (!contentId || !courseId) {
+    throw new Error('Both contentId and courseId are required');
+  }
+
+  const res = await fetchNativeNtApi(
+    `${CONTENT_DETAILS_API}?content_id=${encodeURIComponent(contentId)}&course_id=${encodeURIComponent(courseId)}`,
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+  return parseContentDetailsResponse(res);
+}
+
+async function fetchEduVibeContentObj(contentId, courseId) {
+  if (!contentId || !courseId) {
+    throw new Error('Both contentId and courseId are required');
+  }
+
+  const res = await fetch(
+    `${EDUVIBE_VIDEO_DETAILS_API}?content_id=${encodeURIComponent(contentId)}&course_id=${encodeURIComponent(courseId)}`,
+    {
+      headers: {
+        'Accept': 'application/json, text/plain, */*',
+        'Origin': EDUVIBE_SITE,
+        'Referer': `${EDUVIBE_SITE}/`,
+      },
     }
-  } catch (_) {}
-  return null;
+  );
+  return parseContentDetailsResponse(res);
 }
 
 async function decryptEduVibePayload(base64Str) {

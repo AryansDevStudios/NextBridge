@@ -5,9 +5,10 @@ A unified, high-performance Cloudflare Edge Worker (V8 isolates) that combines b
 ## Features
 
 ### NextToppers (NT) Engine (`/nt/...`)
-- Real-time folder & course queries to `course.nexttoppers.com` (Zero Caching for instant updates)
-- Automated token injection from Firebase RTDB
-- Multi-tier PDF Resolution (Direct CloudFront -> NextHope Edge -> EduVibe AES Decryptor)
+- Native NextToppers API for folders and videos, authenticated using the current EduAuth token from Firestore
+- EduVibe API fallback when native folder or video requests fail
+- PDF resolution through EduVibe first, with authenticated native NextToppers fallback
+- No RTDB token fallback; tokens are refreshed from the EduAuth Firestore document
 - Algorithmic HLS Stream Derivation from MP4 download URLs
 - Universal CORS Proxy for third-party media and documents
 
@@ -30,8 +31,8 @@ A unified, high-performance Cloudflare Edge Worker (V8 isolates) that combines b
 | Category | Route | Purpose |
 |---|---|---|
 | **Health** | `GET /` or `GET /health` | Unified health & status inspection |
-| **NT Content** | `GET /nt/api/folder?courseId=&folderId=` | Real-time folder & chapter contents |
-| **NT PDF** | `GET /nt/api/resolve-pdf?contentId=&courseId=` | 3-tier on-demand PDF resolution pipeline |
+| **NT Content** | `GET /nt/api/folder?courseId=&folderId=` | Native folders with EduVibe fallback |
+| **NT PDF** | `GET /nt/api/resolve-pdf?contentId=&courseId=` | EduVibe-first PDF resolution with native fallback |
 | **NT Proxy** | `GET /nt/api/proxy?url=` | Universal CORS proxy |
 | **PW RPC** | `POST /pw/api/data` | PW batch, content, and video RPC dispatcher |
 | **PW Stream** | `GET /pw/manifest/:folder/master.mpd` | Rewritten MPD manifest with injected BaseURL |

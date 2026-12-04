@@ -4,7 +4,6 @@ import {
   RefreshCw, 
   CheckCircle, 
   Clock, 
-  Key, 
   Layers, 
   Database, 
   Play, 
@@ -32,7 +31,6 @@ import defaultBatchList from '../assets/batch_list.json';
 const FIREBASE_DB_URL = 'https://nxttoppers-archive.onrender.com';
 const FIREBASE_RTDB_URL = 'https://nxttopperindexdb-default-rtdb.asia-southeast1.firebasedatabase.app';
 const RENDER_SYNC_URL = 'https://nxttoppers-archive.onrender.com/api/sync';
-const TOKEN_INFO_URL = 'https://nxttoppers-archive.onrender.com/api/token/info';
 
 const NT_GATEWAYS = [
   'https://nextbridgeapi.adsbackend01.workers.dev',
@@ -41,7 +39,6 @@ const NT_GATEWAYS = [
   'https://nxttoppers-archive.onrender.com'
 ];
 
-// All 47 NextToppers batches from the official catalog
 const NT_BATCHES = defaultBatchList.filter(
   b => !b.batch_id?.startsWith('pw_') && !b.pw_batch_id && b.provider !== 'Physics Wallah'
 );
@@ -54,9 +51,7 @@ export default function AdminNtHubPanel() {
   const [concurrency, setConcurrency] = useState(4);
   const [searchFilter, setSearchFilter] = useState('');
 
-  // ── Token & Backend Status State ──
-  const [tokenInfo, setTokenInfo] = useState(null);
-  const [loadingToken, setLoadingToken] = useState(true);
+  // ── Backend Status State ──
   const [gatewayLatency, setGatewayLatency] = useState(null);
   const [gatewayStatus, setGatewayStatus] = useState('checking'); // 'healthy' | 'degraded' | 'offline'
 
@@ -100,27 +95,12 @@ export default function AdminNtHubPanel() {
     setConsoleLogs(prev => [...prev.slice(-300), { id: Math.random(), time, type, text }]);
   };
 
-  // Fetch Token Info from Render Server
-  const fetchTokenInfo = async () => {
-    setLoadingToken(true);
-    try {
-      const res = await fetch(TOKEN_INFO_URL);
-      if (res.ok) {
-        const data = await res.json();
-        setTokenInfo(data);
-      }
-    } catch (err) {
-      console.warn('[AdminNtHubPanel] Failed to fetch token info:', err);
-    } finally {
-      setLoadingToken(false);
-    }
-  };
-
   // Ping Gateway Health
   const checkGatewayHealth = async () => {
     const start = Date.now();
     try {
-      const res = await fetch(`${NT_GATEWAYS[0]}/api/token/info`, { method: 'HEAD', mode: 'no-cors' }).catch(() => null);
+      const res = await fetch(`${NT_GATEWAYS[0]}/nt/health`);
+      if (!res.ok) throw new Error(`Gateway returned HTTP ${res.status}`);
       const elapsed = Date.now() - start;
       setGatewayLatency(elapsed);
       setGatewayStatus('healthy');
@@ -155,7 +135,6 @@ export default function AdminNtHubPanel() {
   };
 
   useEffect(() => {
-    fetchTokenInfo();
     checkGatewayHealth();
     fetchAutoSyncConfig();
     fetchSyncAuditLogs();
@@ -348,7 +327,7 @@ export default function AdminNtHubPanel() {
               <div className="flex items-center gap-2">
                 <h2 className="text-xl sm:text-2xl font-bold text-white">NextToppers Ingestion Hub</h2>
                 <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-400">
-                  47 BATCHES ACTIVE
+                  {NT_BATCHES.length} BATCHES ACTIVE
                 </span>
               </div>
               <p className="text-xs sm:text-sm text-[#9ca3af] mt-0.5">
@@ -358,13 +337,6 @@ export default function AdminNtHubPanel() {
           </div>
 
           <div className="flex items-center gap-3">
-            <button
-              onClick={fetchTokenInfo}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1e1e1e] hover:bg-[#282828] text-xs font-medium text-white border border-[#333] rounded-lg transition"
-            >
-              <RefreshCw size={13} className={loadingToken ? 'animate-spin text-emerald-400' : ''} />
-              <span>Refresh Token</span>
-            </button>
             <button
               onClick={checkGatewayHealth}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1e1e1e] hover:bg-[#282828] text-xs font-medium text-white border border-[#333] rounded-lg transition"
@@ -376,7 +348,7 @@ export default function AdminNtHubPanel() {
         </div>
 
         {/* Status Metrics Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-4">
           <div className="bg-[#18181b] border border-[#27272a] rounded-lg p-3">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-semibold text-[#a1a1aa] uppercase tracking-wider">Monitored Batches</span>
@@ -408,18 +380,6 @@ export default function AdminNtHubPanel() {
             <p className="text-[11px] text-[#71717a]">Notes & Study Material</p>
           </div>
 
-          <div className="bg-[#18181b] border border-[#27272a] rounded-lg p-3">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-semibold text-[#a1a1aa] uppercase tracking-wider">API Auth Token</span>
-              <Key size={14} className="text-purple-400" />
-            </div>
-            <p className="text-xs font-mono font-bold text-white truncate mt-1">
-              {tokenInfo?.maskedToken || (loadingToken ? 'Loading...' : 'Active')}
-            </p>
-            <p className="text-[11px] text-emerald-400">
-              {tokenInfo?.lastUpdated ? `Sync: ${tokenInfo.lastUpdated}` : 'Authenticated'}
-            </p>
-          </div>
         </div>
       </div>
 
@@ -493,7 +453,7 @@ export default function AdminNtHubPanel() {
               onChange={(e) => setSelectedBatchScope(e.target.value)}
               className="w-full bg-[#18181b] border border-[#27272a] text-white text-xs rounded-lg p-2.5 focus:border-emerald-500 focus:outline-none"
             >
-              <option value="all">⚡ All 47 NextToppers Batches (Complete Catalog)</option>
+              <option value="all">⚡ All {NT_BATCHES.length} NextToppers Batches (Complete Catalog)</option>
               {NT_BATCHES.map((b) => (
                 <option key={b.batch_id} value={b.batch_id}>
                   {b.batch_name} (#{b.batch_id} - {b.class_name || 'All Classes'})
@@ -501,7 +461,7 @@ export default function AdminNtHubPanel() {
               ))}
             </select>
             <p className="text-[11px] text-[#71717a] mt-1.5">
-              Select all 47 batches or target an individual batch for pinpoint debugging.
+              Select all {NT_BATCHES.length} batches or target an individual batch for pinpoint debugging.
             </p>
           </div>
 
@@ -715,7 +675,7 @@ export default function AdminNtHubPanel() {
                         {log.mode || 'SMART'} SYNC
                       </span>
                       <span className="text-[10px] px-1.5 py-0.2 bg-emerald-500/15 text-emerald-400 rounded">
-                        {log.batchesProcessed || 47} BATCHES
+                        {log.batchesProcessed ?? NT_BATCHES.length} BATCHES
                       </span>
                     </div>
                     <p className="text-[11px] text-[#71717a]">
@@ -738,13 +698,13 @@ export default function AdminNtHubPanel() {
         </div>
       </div>
 
-      {/* ── BATCH CATALOG MATRIX (47 BATCHES) ── */}
+      {/* ── BATCH CATALOG MATRIX ── */}
       <div className="bg-[#121212] border border-[#262626] rounded-xl p-5 sm:p-6 shadow-sm space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#262626] pb-4">
           <div>
             <h3 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
               <Database size={18} className="text-emerald-400" />
-              <span>NextToppers Batch Directory ({filteredBatches.length} / 47)</span>
+              <span>NextToppers Batch Directory ({filteredBatches.length} / {NT_BATCHES.length})</span>
             </h3>
             <p className="text-xs text-[#9ca3af]">
               Live status, video/PDF counts, and individual on-demand sync triggers.
