@@ -5,6 +5,7 @@
   "description": "NextBridge Unified Cloudflare Edge Gateway for NextToppers & Physics Wallah",
   "main": "worker.js",
   "scripts": {
+    "test": "node --test",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
     "tail": "wrangler tail"

@@ -1655,7 +1655,10 @@ async function readNtApiJson(response, provider) {
     throw new Error(`${provider} returned HTTP ${response.status}`);
   }
   const json = await response.json();
-  if (!json || json.success === false || Number(json.responseCode) >= 400) {
+  const responseCode = Number(json?.responseCode);
+  const hasExplicitSuccess = typeof json?.success === 'boolean';
+  const hasHttpErrorCode = Number.isFinite(responseCode) && responseCode >= 400 && responseCode < 600;
+  if (!json || json.success === false || (!hasExplicitSuccess && hasHttpErrorCode)) {
     throw new Error(json?.message || `${provider} returned an unsuccessful response`);
   }
   return json;
