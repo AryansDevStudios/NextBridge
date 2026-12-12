@@ -28,6 +28,15 @@ import {
 import { downloadManager } from '../services/DownloadManager';
 import { pwApiService, getPwBaseUrl, toProxiedPdfUrl, getPdfProxyCandidates, isCloudFrontSignatureExpired } from '../services/PwApiService';
 import { ntApiService } from '../services/NtApiService';
+import { getRotatedWorkers } from '../utils/workerPool';
+import {
+  getPdfProxyCandidatesForUrl,
+  isDirectPdfSourceUrl,
+  isEphemeralOrLocalPdfUrl,
+  parseLxPdfParams,
+  probePdfUrlCandidate,
+  unwrapProxiedPdfUrl,
+} from '../utils/pdfUrlHelpers';
 import YouTubePlayerCore from './YouTubePlayerCore';
 import {
   formatSeekTime,
@@ -269,39 +278,66 @@ const VideoPlayer = ({ item, onClose, user }) => {
     return () => { isMounted = false; };
   }, [item, isVideoNeedingResolution, isNtVideoNeedingResolution, rawNtUrl, resolveInitialFullUrl]);
 
-  const isDirectCloudFrontPdf = Boolean(
-    item.type === 'pdf' &&
-    item.url &&
-    item.url.includes('cloudfront.net') &&
-    item.url.toLowerCase().includes('.pdf')
+  const initialDirectPdfUrl = React.useMemo(() => {
+    if (item.type !== 'pdf') return '';
+    const candidates = [
+      item.resolvedSourceUrl,
+      item.directPdfUrl,
+      item.rawFileUrl,
+      item.raw_file_url,
+      item.url,
+    ];
+    for (const candidate of candidates) {
+      if (candidate && isDirectPdfSourceUrl(candidate)) {
+        return unwrapProxiedPdfUrl(candidate);
+      }
+    }
+    return '';
+  }, [item]);
+
+  const initialLocalPdfUrl = React.useMemo(() => {
+    if (item.type !== 'pdf') return '';
+    return item.url && isEphemeralOrLocalPdfUrl(item.url) ? item.url : '';
+  }, [item]);
+
+  const isPwPdf = Boolean(
+    item.type === 'pdf' && (
+      item.isDynamicPw ||
+      Boolean(parseLxPdfParams(item.url || '')) ||
+      (item.url || '').includes('space-z.ai') ||
+      (item.batchId && item.subjectId) ||
+      String(item.source || '').toLowerCase() === 'pw'
+    )
   );
 
   const isNtPdfNeedingResolution = Boolean(
     item.type === 'pdf' &&
-    !isDirectCloudFrontPdf && (
+    !initialDirectPdfUrl && (
       item.isDynamicNt ||
       item.needsResolve ||
       !item.url ||
       (item.url || '').includes('/dl/r/') ||
       (item.url || '').includes('course.nexttoppers.com') ||
-      (item.courseId && !item.isDynamicPw && !item.provider?.includes('Physics Wallah'))
+      ((item.courseId || item.course_id) && !isPwPdf && !item.provider?.includes('Physics Wallah'))
     )
   );
 
   const needsResolution = Boolean(
-    item.type === 'pdf' && (
-      item.isDynamicPw || 
-      (item.url || '').includes('lxpdf') || 
-      (item.url || '').includes('space-z.ai') || 
-      (item.url || '').includes('static.pw.live') ||
+    item.type === 'pdf' && !initialLocalPdfUrl && (
+      !initialDirectPdfUrl ||
+      isPwPdf ||
+      (initialDirectPdfUrl || '').includes('static.pw.live') ||
       isNtPdfNeedingResolution
     )
   );
+
   const [resolvedPdfUrl, setResolvedPdfUrl] = useState(() => {
     if (item.type !== 'pdf') return '';
-    if (needsResolution) return '';
-    return item.url || '';
+    if (initialLocalPdfUrl) return initialLocalPdfUrl;
+    if (!needsResolution && initialDirectPdfUrl) return initialDirectPdfUrl;
+    return '';
   });
+  const [resolvedSourcePdfUrl, setResolvedSourcePdfUrl] = useState(() => initialDirectPdfUrl);
   const [isResolvingPdf, setIsResolvingPdf] = useState(needsResolution);
   const [pdfResolveError, setPdfResolveError] = useState('');
   const [showPdfDownloadMenu, setShowPdfDownloadMenu] = useState(false);
@@ -477,115 +513,119 @@ const VideoPlayer = ({ item, onClose, user }) => {
     };
   }, [item?.id, item?.isSecure, item?.preventScreenshots, item?.secureVideo]);
 
-// Module-level in-memory cache for resolved PDF blob URLs (0ms instant re-opening across lectures & notes)
-const pdfBlobCache = new Map();
-
-async function fetchVerifiedPdfBlob(candidates, signal) {
-  for (const url of candidates) {
-    if (!url) continue;
-    if (url.startsWith('blob:') || url.startsWith('file:') || url.startsWith('capacitor:')) {
-      return { blobUrl: url, blob: null };
-    }
+  // Lightweight PDF resolution & range verification (never buffers multi-MB PDFs in JS memory)
+  const resolveAndLoadPdf = useCallback(async (signal) => {
+    if (item.type !== 'pdf') return;
     try {
-      const res = await fetch(url, {
-        signal,
-        headers: { Accept: 'application/pdf,application/octet-stream,*/*' }
-      });
-      if (!res.ok) continue;
-      const blob = await res.blob();
-      if (!blob || blob.size < 100) continue;
-      // Validate PDF header magic bytes "%PDF-"
-      const head = await blob.slice(0, 5).text().catch(() => '');
-      if (head.startsWith('%PDF') || blob.type === 'application/pdf') {
-        const blobUrl = URL.createObjectURL(blob);
-        return { blobUrl, blob };
+      setPdfResolveError('');
+      setIsResolvingPdf(true);
+
+      // 1. Check local offline download first (OPFS/IDB via SW or Capacitor file stream)
+      const localUrl = await downloadManager.getPdfLocalUrl(item);
+      if (signal?.aborted) return;
+      if (localUrl) {
+        setResolvedPdfUrl(localUrl);
+        const savedRecord = downloadManager.getDownloadedItem(item.id);
+        const savedSource = savedRecord?.resolvedSourceUrl || savedRecord?.url || initialDirectPdfUrl;
+        if (savedSource && isDirectPdfSourceUrl(savedSource)) {
+          setResolvedSourcePdfUrl(unwrapProxiedPdfUrl(savedSource));
+        }
+        setIsResolvingPdf(false);
+        return;
       }
-    } catch (_) {
-      // try next candidate URL
+
+      // If opened with a pre-verified local URL and nothing is in downloads yet, display it cleanly
+      if (initialLocalPdfUrl) {
+        setResolvedPdfUrl(initialLocalPdfUrl);
+        setIsResolvingPdf(false);
+        return;
+      }
+
+      // 2. Resolve canonical upstream URL
+      let canonicalSource = initialDirectPdfUrl || '';
+
+      if (!canonicalSource) {
+        if (isPwPdf) {
+          const pwUrl = await pwApiService.resolvePdfUrl(item);
+          canonicalSource = unwrapProxiedPdfUrl(pwUrl);
+          if (!canonicalSource || !isDirectPdfSourceUrl(canonicalSource)) {
+            throw new Error('Unable to resolve document stream from Physics Wallah gateway.');
+          }
+        } else if (isNtPdfNeedingResolution || item.courseId || item.course_id || item.contentId || (item.url || '').includes('/dl/r/')) {
+          const ntUrl = await ntApiService.resolvePdfUrl(item);
+          canonicalSource = unwrapProxiedPdfUrl(ntUrl);
+          if (!canonicalSource || !isDirectPdfSourceUrl(canonicalSource)) {
+            throw new Error('Unable to resolve direct PDF document from NextToppers edge pipeline.');
+          }
+        }
+      }
+
+      if (signal?.aborted) return;
+
+      if (!canonicalSource || !isDirectPdfSourceUrl(canonicalSource)) {
+        throw new Error('Document URL could not be resolved.');
+      }
+
+      setResolvedSourcePdfUrl(canonicalSource);
+
+      // 3. Build candidate proxy list & probe lightweight Range header (max ~1 KB, zero OOM)
+      const candidates = Array.from(new Set([
+        ...(canonicalSource.includes('static.pw.live')
+          ? getPdfProxyCandidates(canonicalSource)
+          : getPdfProxyCandidatesForUrl(canonicalSource, getRotatedWorkers())),
+      ].filter(Boolean)));
+
+      const preferHeadFirst = Capacitor.isNativePlatform();
+      let verifiedCandidate = '';
+      for (const candidateUrl of candidates) {
+        if (signal?.aborted) return;
+        try {
+          const probe = await probePdfUrlCandidate(candidateUrl, {
+            signal,
+            preferHeadFirst,
+            timeoutMs: 9000,
+          });
+          if (probe.ok) {
+            verifiedCandidate = candidateUrl;
+            break;
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' && signal?.aborted) return;
+        }
+      }
+
+      if (signal?.aborted) return;
+
+      const finalViewerUrl = verifiedCandidate || (
+        canonicalSource.includes('static.pw.live')
+          ? toProxiedPdfUrl(canonicalSource)
+          : (candidates[0] || canonicalSource)
+      );
+
+      setResolvedPdfUrl(finalViewerUrl);
+      setIsResolvingPdf(false);
+    } catch (e) {
+      if (signal?.aborted) return;
+      console.warn('[VideoPlayer] PDF resolution error:', e);
+      setIsResolvingPdf(false);
+      setPdfResolveError(e.message || 'Failed to load PDF document');
+      if (initialDirectPdfUrl && isDirectPdfSourceUrl(initialDirectPdfUrl)) {
+        setResolvedSourcePdfUrl(initialDirectPdfUrl);
+        setResolvedPdfUrl(
+          initialDirectPdfUrl.includes('static.pw.live')
+            ? toProxiedPdfUrl(initialDirectPdfUrl)
+            : initialDirectPdfUrl
+        );
+      }
     }
-  }
-  return null;
-}
+  }, [item, initialDirectPdfUrl, initialLocalPdfUrl, isPwPdf, isNtPdfNeedingResolution]);
 
   // PDF reading tracker
   useEffect(() => {
     if (item.type === 'pdf') {
-      let isMounted = true;
       const abortCtrl = new AbortController();
+      resolveAndLoadPdf(abortCtrl.signal);
 
-      const syncPdfUrl = async () => {
-        try {
-          setPdfResolveError('');
-          const cacheKey = String(item.id || item.url || '');
-          if (cacheKey && pdfBlobCache.has(cacheKey)) {
-            setResolvedPdfUrl(pdfBlobCache.get(cacheKey));
-            setIsResolvingPdf(false);
-            return;
-          }
-
-          setIsResolvingPdf(true);
-
-          // 1. Check local offline download first
-          const localUrl = await downloadManager.getPdfLocalUrl(item);
-          if (isMounted && localUrl && localUrl !== item.url) {
-            if (cacheKey) pdfBlobCache.set(cacheKey, localUrl);
-            setResolvedPdfUrl(localUrl);
-            setIsResolvingPdf(false);
-            return;
-          }
-
-          let resolvedDirectUrl = item.url || '';
-
-          // 2. Resolve NextToppers on-demand PDFs via edge pipeline
-          if (isNtPdfNeedingResolution) {
-            resolvedDirectUrl = await ntApiService.resolvePdfUrl(item);
-            if (!resolvedDirectUrl || resolvedDirectUrl.includes('/dl/r/')) {
-              throw new Error('Unable to resolve direct PDF document from NextToppers edge pipeline.');
-            }
-          } else if (item.isDynamicPw || (item.url || '').includes('lxpdf') || (item.url || '').includes('space-z.ai') || (item.url || '').includes('static.pw.live')) {
-            // 3. Resolve PW on-demand PDFs
-            resolvedDirectUrl = await pwApiService.resolvePdfUrl(item);
-            if (!resolvedDirectUrl) {
-              throw new Error('Unable to resolve document stream from Physics Wallah gateway.');
-            }
-          }
-
-          // Build candidate URLs with 4-tier proxy fallbacks (Cloudflare -> Netlify -> Render -> Archive)
-          const cleanUrl = resolvedDirectUrl.startsWith('/api/lxpdf/') 
-            ? decodeURIComponent(resolvedDirectUrl.replace('/api/lxpdf/', ''))
-            : resolvedDirectUrl;
-
-          const candidates = Array.from(new Set([
-            resolvedDirectUrl,
-            ...getPdfProxyCandidates(cleanUrl)
-          ].filter(Boolean)));
-
-          const result = await fetchVerifiedPdfBlob(candidates, abortCtrl.signal);
-          if (!isMounted) return;
-
-          if (result && result.blobUrl) {
-            if (cacheKey) pdfBlobCache.set(cacheKey, result.blobUrl);
-            setResolvedPdfUrl(result.blobUrl);
-            setIsResolvingPdf(false);
-          } else {
-            // Fallback to proxied URL if blob creation failed
-            const fallbackProxied = isNtPdfNeedingResolution 
-              ? ntApiService.toProxiedUrl(resolvedDirectUrl)
-              : toProxiedPdfUrl(resolvedDirectUrl);
-            setResolvedPdfUrl(fallbackProxied);
-            setIsResolvingPdf(false);
-          }
-        } catch (e) {
-          console.warn('[VideoPlayer] PDF resolution error:', e);
-          if (isMounted) {
-            setIsResolvingPdf(false);
-            setPdfResolveError(e.message || 'Failed to load PDF document');
-            if (item.url && !isNtPdfNeedingResolution) {
-              setResolvedPdfUrl(toProxiedPdfUrl(item.url));
-            }
-          }
-        }
-      };
       let pdfStartTime = Date.now();
       const flushPdfTime = () => {
         const elapsedSecs = Math.floor((Date.now() - pdfStartTime) / 1000);
@@ -620,26 +660,35 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
       const unsub = downloadManager.subscribe(() => {
         setIsPdfDownloaded(downloadManager.isDownloaded(item.id));
         setIsPdfDownloading(downloadManager.isDownloading(item.id));
-        syncPdfUrl();
       });
 
       return () => {
-        isMounted = false;
         try { abortCtrl.abort(); } catch (_) {}
         clearInterval(pdfInterval);
         flushPdfTime();
         unsub();
       };
     }
-  }, [item.type, item.id, isPdfDownloaded]);
+  }, [item.type, item.id, isPdfDownloaded, resolveAndLoadPdf, user]);
+
+  const buildPdfActionItem = () => {
+    const canonical =
+      resolvedSourcePdfUrl ||
+      initialDirectPdfUrl ||
+      (item.url && isDirectPdfSourceUrl(item.url) ? unwrapProxiedPdfUrl(item.url) : item.url);
+    return {
+      ...item,
+      resolvedSourceUrl: resolvedSourcePdfUrl || initialDirectPdfUrl || item.resolvedSourceUrl,
+      url: canonical,
+    };
+  };
 
   const handleDownloadPdfToApp = async () => {
     if (!allowPdfDownload) return;
     setShowPdfDownloadMenu(false);
     setPdfDownloadError('');
     try {
-      const itemToDownload = resolvedPdfUrl ? { ...item, url: resolvedPdfUrl } : item;
-      await downloadManager.downloadPdf(itemToDownload);
+      await downloadManager.downloadPdf(buildPdfActionItem());
       showToast('Saved to App for offline reading!');
     } catch (err) {
       setPdfDownloadError(err.message || 'Failed to download PDF');
@@ -652,8 +701,7 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
     setIsSavingToDevice(true);
     setPdfDownloadError('');
     try {
-      const itemToSave = resolvedPdfUrl ? { ...item, url: resolvedPdfUrl } : item;
-      await downloadManager.saveToDevice(itemToSave);
+      await downloadManager.saveToDevice(buildPdfActionItem());
       showToast('Saved to device Downloads folder!');
     } catch (err) {
       setPdfDownloadError(err.message || 'Failed to save to device');
@@ -667,8 +715,7 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
     setIsSharingPdf(true);
     setPdfDownloadError('');
     try {
-      const itemToShare = resolvedPdfUrl ? { ...item, url: resolvedPdfUrl } : item;
-      await downloadManager.sharePdf(itemToShare);
+      await downloadManager.sharePdf(buildPdfActionItem());
     } catch (err) {
       setPdfDownloadError(err.message || 'Failed to share PDF');
     } finally {
@@ -702,6 +749,31 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
           WebkitUserSelect: 'text'
         }}
       >
+        {pdfDownloadError && (
+          <div
+            onClick={() => setPdfDownloadError('')}
+            style={{
+              position: 'absolute',
+              top: '56px',
+              left: '50%',
+              transform: 'translateX(-50%)',
+              background: 'rgba(127, 29, 29, 0.95)',
+              border: '1px solid #ef4444',
+              color: '#fecaca',
+              padding: '8px 16px',
+              borderRadius: '8px',
+              boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+              fontSize: '0.8rem',
+              fontWeight: 600,
+              zIndex: 10006,
+              cursor: 'pointer',
+              maxWidth: '90vw'
+            }}
+          >
+            {pdfDownloadError}
+          </div>
+        )}
+
         {pdfActionToast && (
           <div style={{
             position: 'absolute',
@@ -1051,35 +1123,7 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
             <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', justifyContent: 'center' }}>
               <button
                 type="button"
-                onClick={() => {
-                  setPdfResolveError('');
-                  setIsResolvingPdf(true);
-                  const resolvePromise = isNtPdfNeedingResolution 
-                    ? ntApiService.resolvePdfUrl(item) 
-                    : pwApiService.resolvePdfUrl(item);
-
-                  resolvePromise.then(async url => {
-                    if (url && !url.includes('/dl/r/')) {
-                      const cleanUrl = url.startsWith('/api/lxpdf/') ? decodeURIComponent(url.replace('/api/lxpdf/', '')) : url;
-                      const candidates = Array.from(new Set([
-                        url,
-                        ...getPdfProxyCandidates(cleanUrl)
-                      ].filter(Boolean)));
-                      const res = await fetchVerifiedPdfBlob(candidates);
-                      const finalUrl = res?.blobUrl || (isNtPdfNeedingResolution ? ntApiService.toProxiedUrl(url) : toProxiedPdfUrl(url));
-                      const cacheKey = String(item.id || item.url || '');
-                      if (cacheKey && res?.blobUrl) pdfBlobCache.set(cacheKey, res.blobUrl);
-                      setResolvedPdfUrl(finalUrl);
-                      setIsResolvingPdf(false);
-                    } else {
-                      setPdfResolveError('Retry failed. Upstream source unavailable.');
-                      setIsResolvingPdf(false);
-                    }
-                  }).catch(e => {
-                    setPdfResolveError(e.message || 'Retry failed');
-                    setIsResolvingPdf(false);
-                  });
-                }}
+                onClick={() => resolveAndLoadPdf()}
                 style={{
                   display: 'flex',
                   alignItems: 'center',
@@ -1166,7 +1210,7 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
             <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap', justifyContent: 'center' }}>
               <button
                 onClick={() => {
-                  const targetUrl = item.url || resolvedPdfUrl;
+                  const targetUrl = resolvedSourcePdfUrl || resolvedPdfUrl || item.url;
                   if (targetUrl) window.open(targetUrl, '_blank', 'noopener,noreferrer');
                 }}
                 style={{
@@ -1190,7 +1234,7 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
 
               <button
                 onClick={() => {
-                  const targetUrl = item.url || resolvedPdfUrl;
+                  const targetUrl = resolvedSourcePdfUrl || resolvedPdfUrl || item.url;
                   if (targetUrl) {
                     navigator.clipboard?.writeText(targetUrl);
                     setPdfActionToast('Link copied to clipboard');
@@ -1217,27 +1261,38 @@ async function fetchVerifiedPdfBlob(candidates, signal) {
             </div>
           </div>
         ) : (
-          <div style={{ flex: 1, width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: '#202124', userSelect: 'text', WebkitUserSelect: 'text' }}>
-            <iframe 
-              key={resolvedPdfUrl || item.url}
-              src={`${window.location.origin || ''}/pdfjs/web/viewer.html?file=${encodeURIComponent(resolvedPdfUrl || item.url)}#zoom=page-width`} 
-              style={{ 
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%', 
-                height: '100%', 
-                minWidth: '100%',
-                minHeight: '100%', 
-                border: 'none', 
-                display: 'block',
-                userSelect: 'text',
-                WebkitUserSelect: 'text'
-              }} 
-              title={item.title}
-              allowFullScreen
-            />
-          </div>
+          (() => {
+            const activeViewerFileUrl = resolvedPdfUrl || (isDirectPdfSourceUrl(item.url) ? toProxiedPdfUrl(item.url) : '');
+            const isCapacitorLocalFile = activeViewerFileUrl.includes('/_capacitor_file_/');
+            const viewerSrc = activeViewerFileUrl
+              ? `${window.location.origin || ''}/pdfjs/web/viewer.html?file=${encodeURIComponent(activeViewerFileUrl)}${isCapacitorLocalFile ? '&disablerange=true&disablestream=true' : ''}#zoom=page-width`
+              : '';
+            return (
+              <div style={{ flex: 1, width: '100%', height: '100%', position: 'relative', overflow: 'hidden', background: '#202124', userSelect: 'text', WebkitUserSelect: 'text' }}>
+                {viewerSrc && (
+                  <iframe 
+                    key={viewerSrc}
+                    src={viewerSrc} 
+                    style={{ 
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%', 
+                      height: '100%', 
+                      minWidth: '100%',
+                      minHeight: '100%', 
+                      border: 'none', 
+                      display: 'block',
+                      userSelect: 'text',
+                      WebkitUserSelect: 'text'
+                    }} 
+                    title={item.title}
+                    allowFullScreen
+                  />
+                )}
+              </div>
+            );
+          })()
         )}
       </div>
     );

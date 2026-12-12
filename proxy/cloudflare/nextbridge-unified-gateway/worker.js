@@ -20,8 +20,8 @@ const WORKER_VERSION = '1.0.1';
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, HEAD, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, X-Requested-With, Origin, Accept, *',
-  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, *',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, Range, If-Range, X-Requested-With, Origin, Accept, *',
+  'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Type, Content-Disposition, *',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -204,7 +204,7 @@ export default {
       }
 
       // PW PDF Redirection
-      if (pathname === '/api/lxpdf') {
+      if (pathname === '/api/lxpdf' || pathname.startsWith('/api/lxpdf/')) {
         return handlePwPdfRedirect(url);
       }
 
@@ -316,7 +316,7 @@ async function routePw(subPath, url, request, env, ctx, prefix = '/pw') {
     return handlePwRelay(subPath, url, request);
   }
 
-  if (subPath === '/api/lxpdf') {
+  if (subPath === '/api/lxpdf' || subPath.startsWith('/api/lxpdf/')) {
     return handlePwPdfRedirect(url);
   }
 
@@ -410,11 +410,9 @@ async function handleNtFolder(url) {
           /notes|dpp|worksheet|assignment|sample paper|formula/i.test(title);
 
         if (isPdf) {
-          let directPdfUrl = primaryUrl.toLowerCase().includes('.pdf') ? primaryUrl : null;
+          const isRealPdfUrl = primaryUrl.toLowerCase().includes('.pdf') && !primaryUrl.includes('/dl/r/');
+          const directPdfUrl = isRealPdfUrl ? primaryUrl : null;
           const dynamicLink = dataObj.dynamic_link || (primaryUrl.includes('/dl/r/') ? primaryUrl : '');
-          if (!directPdfUrl && dynamicLink) {
-            directPdfUrl = dynamicLink;
-          }
 
           items.push({
             id: itemId,
@@ -425,7 +423,7 @@ async function handleNtFolder(url) {
             courseId,
             contentId: itemId,
             isLocked: dataObj.is_locked ?? 0,
-            needsResolve: !directPdfUrl || !directPdfUrl.toLowerCase().includes('.pdf'),
+            needsResolve: !isRealPdfUrl,
           });
         } else {
           let parsedDownloadUrls = null;
@@ -515,7 +513,7 @@ async function handleNtResolvePdf(url) {
   const courseId = url.searchParams.get('courseId') || url.searchParams.get('course_id');
 
   if (!contentId || !courseId) {
-    return jsonResponse({ success: false, error: 'Both contentId and courseId are required' }, 400);
+    return jsonResponse({ success: false, error: 'Both contentId and courseId are required' }, 400, { 'Cache-Control': 'no-store' });
   }
 
   let upstreamErrors = [];
@@ -527,9 +525,19 @@ async function handleNtResolvePdf(url) {
   for (const pdfSource of pdfSources) {
     try {
       const details = await pdfSource.fetch();
-      const directUrl = details?.file_url || details?.download_url || details?.url || '';
+      const directUrl =
+        details?.file_url ||
+        details?.download_url ||
+        details?.pdf_url ||
+        details?.document_url ||
+        details?.url ||
+        '';
       if (!directUrl) {
         throw new Error(`${pdfSource.source} returned no PDF URL`);
+      }
+
+      if (String(directUrl).toLowerCase().includes('/dl/r/')) {
+        throw new Error(`${pdfSource.source} returned an unresolved dynamic link`);
       }
 
       const pdfUrl = new URL(directUrl);
@@ -553,7 +561,7 @@ async function handleNtResolvePdf(url) {
   return jsonResponse({
     success: false,
     error: `PDF resolution failed. ${upstreamErrors.join('; ')}`,
-  }, 502);
+  }, 502, { 'Cache-Control': 'no-store' });
 }
 
 function buildResolvedVideoPayload(details, contentId, courseId, source) {
@@ -1559,14 +1567,87 @@ async function handlePwRelay(path, url, request) {
   return new Response(res.body, { status: res.status, headers: outHeaders });
 }
 
+function isBlockedProxyHostname(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host === '0.0.0.0' || host === '::1' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.)/.test(host)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return true;
+  if (/^(fc|fd|fe80:)/i.test(host)) return true;
+  return false;
+}
+
+function unwrapProxyTargetUrl(rawUrl) {
+  let current = String(rawUrl || '').trim();
+  for (let hop = 0; hop < 3 && current; hop += 1) {
+    try {
+      const parsed = new URL(current);
+      if (parsed.pathname.endsWith('/api/proxy') && parsed.searchParams.has('url')) {
+        const inner = parsed.searchParams.get('url');
+        if (!inner || inner === current) break;
+        current = inner.trim();
+        continue;
+      }
+      break;
+    } catch {
+      break;
+    }
+  }
+  return current;
+}
+
+function buildSafeAttachmentDisposition(rawName) {
+  const cleaned = String(rawName || 'document.pdf')
+    .replace(/[\\/:*?"<>|\r\n\0]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140) || 'document.pdf';
+  const ensured = /\.[a-z0-9]{2,5}$/i.test(cleaned) ? cleaned : `${cleaned}.pdf`;
+  const asciiFallback = ensured.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(ensured);
+  return {
+    filename: ensured,
+    header: `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`,
+  };
+}
+
+function buildProxyRedirectUrl(origin, targetUrl, sourceSearchParams) {
+  const params = new URLSearchParams({ url: targetUrl });
+  if (sourceSearchParams?.get('download') === '1') {
+    params.set('download', '1');
+    const filename = sourceSearchParams.get('filename');
+    if (filename) params.set('filename', filename);
+  }
+  return `${origin}/api/proxy?${params.toString()}`;
+}
+
 async function handlePwPdfRedirect(url) {
+  const suffixMatch = url.pathname.match(/\/api\/lxpdf\/(.+)$/);
+  if (suffixMatch?.[1]) {
+    try {
+      const decodedTarget = unwrapProxyTargetUrl(decodeURIComponent(suffixMatch[1]));
+      const parsed = new URL(decodedTarget);
+      if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !isBlockedProxyHostname(parsed.hostname)) {
+        const proxiedUrl = buildProxyRedirectUrl(url.origin, parsed.toString(), url.searchParams);
+        if (url.searchParams.get('format') === 'json') {
+          return jsonResponse({ success: true, url: parsed.toString(), proxiedUrl }, 200, { 'Cache-Control': 'no-store' });
+        }
+        return new Response(null, { status: 302, headers: { ...CORS_HEADERS, Location: proxiedUrl, 'Cache-Control': 'no-store' } });
+      }
+    } catch {
+      return jsonResponse({ success: false, error: 'Invalid encoded target URL' }, 400, { 'Cache-Control': 'no-store' });
+    }
+  }
+
   const batchId = url.searchParams.get('batchId') || '';
   const subjectId = url.searchParams.get('subjectId') || '';
   const pdfId = url.searchParams.get('pdfId') || '';
   const attachmentId = url.searchParams.get('attachmentId') || '';
 
-  if (!batchId || !subjectId || !pdfId || !attachmentId) {
-    return jsonResponse({ success: false, error: 'Missing parameters' }, 400);
+  if (!batchId || !subjectId || !pdfId) {
+    return jsonResponse({ success: false, error: 'Missing parameters' }, 400, { 'Cache-Control': 'no-store' });
   }
 
   try {
@@ -1577,51 +1658,104 @@ async function handlePwPdfRedirect(url) {
     if (lxRes.ok) {
       const body = await lxRes.json();
       const d = body?.data;
+      let fullUrl = '';
       if (d?.baseUrl && d?.key) {
-        const fullUrl = `${d.baseUrl.replace(/\/+$/, '')}/${d.key.replace(/^\/+/, '')}`;
-        const proxiedUrl = `${url.origin}/api/proxy?url=${encodeURIComponent(fullUrl)}`;
-        return new Response(null, { status: 302, headers: { ...CORS_HEADERS, 'Location': proxiedUrl } });
+        fullUrl = `${d.baseUrl.replace(/\/+$/, '')}/${d.key.replace(/^\/+/, '')}`;
+      } else if (d?.url && /^https?:\/\//i.test(d.url)) {
+        fullUrl = d.url;
+      } else if (d?.baseUrl && /^https?:\/\//i.test(d.baseUrl)) {
+        fullUrl = d.baseUrl;
+      }
+
+      if (fullUrl) {
+        const unproxied = unwrapProxyTargetUrl(fullUrl);
+        const parsed = new URL(unproxied);
+        if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && !isBlockedProxyHostname(parsed.hostname)) {
+          const proxiedUrl = buildProxyRedirectUrl(url.origin, parsed.toString(), url.searchParams);
+          if (url.searchParams.get('format') === 'json') {
+            return jsonResponse({ success: true, url: parsed.toString(), proxiedUrl }, 200, { 'Cache-Control': 'no-store' });
+          }
+          return new Response(null, { status: 302, headers: { ...CORS_HEADERS, Location: proxiedUrl, 'Cache-Control': 'no-store' } });
+        }
       }
     }
   } catch (_) {}
 
-  return jsonResponse({ success: false, error: 'PDF not available' }, 404);
+  return jsonResponse({ success: false, error: 'PDF not available' }, 404, { 'Cache-Control': 'no-store' });
 }
 
 // ─── UNIVERSAL WILDCARD CORS PROXY ───────────────────────────────────────────
 
 async function handleUniversalProxy(url, request) {
-  const targetUrl = url.searchParams.get('url');
-  if (!targetUrl) return jsonResponse({ error: 'Missing ?url= query parameter' }, 400);
+  const rawTargetUrl = url.searchParams.get('url');
+  if (!rawTargetUrl) return jsonResponse({ error: 'Missing ?url= query parameter' }, 400, { 'Cache-Control': 'no-store' });
+
+  const unwrappedUrl = unwrapProxyTargetUrl(rawTargetUrl);
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(unwrappedUrl);
+  } catch {
+    return jsonResponse({ error: 'Invalid ?url= query parameter' }, 400, { 'Cache-Control': 'no-store' });
+  }
+
+  if (parsedTarget.protocol !== 'https:' && parsedTarget.protocol !== 'http:') {
+    return jsonResponse({ error: 'Unsupported URL protocol' }, 400, { 'Cache-Control': 'no-store' });
+  }
+  if (isBlockedProxyHostname(parsedTarget.hostname)) {
+    return jsonResponse({ error: 'Target host is not permitted' }, 403, { 'Cache-Control': 'no-store' });
+  }
 
   try {
     const forwardHeaders = new Headers();
     forwardHeaders.set('User-Agent', UA);
     forwardHeaders.set('Accept', request.headers.get('Accept') || '*/*');
+    forwardHeaders.set('Accept-Encoding', 'identity');
 
     const range = request.headers.get('Range');
     if (range) {
       forwardHeaders.set('Range', range);
     }
+    const ifRange = request.headers.get('If-Range');
+    if (ifRange) {
+      forwardHeaders.set('If-Range', ifRange);
+    }
 
-    const proxyRes = await fetch(targetUrl, {
+    const proxyRes = await fetch(parsedTarget.toString(), {
       method: request.method,
       headers: forwardHeaders,
+      redirect: 'follow',
     });
 
     const newHeaders = new Headers(proxyRes.headers);
     Object.entries(CORS_HEADERS).forEach(([k, v]) => newHeaders.set(k, v));
     newHeaders.delete('Content-Security-Policy');
     newHeaders.delete('X-Frame-Options');
-    newHeaders.set('Cache-Control', 'public, max-age=86400');
 
-    return new Response(proxyRes.body, {
+    if (url.searchParams.get('download') === '1' && proxyRes.ok) {
+      const disposition = buildSafeAttachmentDisposition(url.searchParams.get('filename') || 'document.pdf');
+      newHeaders.set('Content-Disposition', disposition.header);
+      newHeaders.set('X-Content-Type-Options', 'nosniff');
+      const upstreamType = (newHeaders.get('Content-Type') || '').toLowerCase();
+      if (!upstreamType || upstreamType.includes('octet-stream')) {
+        if (disposition.filename.toLowerCase().endsWith('.pdf')) {
+          newHeaders.set('Content-Type', 'application/pdf');
+        }
+      }
+    }
+
+    if (!proxyRes.ok) {
+      newHeaders.set('Cache-Control', 'no-store');
+    } else if (request.method === 'GET' && !range && url.searchParams.get('download') !== '1') {
+      newHeaders.set('Cache-Control', 'public, max-age=86400');
+    }
+
+    return new Response(request.method === 'HEAD' ? null : proxyRes.body, {
       status: proxyRes.status,
       statusText: proxyRes.statusText,
       headers: newHeaders,
     });
   } catch (err) {
-    return jsonResponse({ error: `Proxy fetch failed: ${err.message}` }, 502);
+    return jsonResponse({ error: `Proxy fetch failed: ${err.message}` }, 502, { 'Cache-Control': 'no-store' });
   }
 }
 

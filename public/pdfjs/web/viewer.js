@@ -536,10 +536,29 @@ const PDFViewerApplication = {
     const queryString = document.location.search.substring(1);
     const params = (0, _ui_utils.parseQueryString)(queryString);
     file = params.get("file") ?? _app_options.AppOptions.get("defaultUrl");
-    if (file && typeof file === "string" && file.includes("static.pw.live") && !file.includes("corsproxy-bppd.onrender.com") && !file.includes("/api/pw-static")) {
-      const stripped = file.replace(/^https?:\/\/static\.pw\.live\/?/, "").trim();
-      if (stripped.length > 5) {
-        file = `https://corsproxy-bppd.onrender.com/proxy?url=${encodeURIComponent(file)}`;
+    if (params.get("disablerange") === "true") {
+      _app_options.AppOptions.set("disableRange", true);
+    }
+    if (params.get("disablestream") === "true") {
+      _app_options.AppOptions.set("disableStream", true);
+    }
+    if (file && typeof file === "string") {
+      const isAlreadyProxiedOrLocal =
+        file.includes("workers.dev/api/proxy") ||
+        file.includes("/api/proxy?url=") ||
+        file.includes("/nt/api/proxy?url=") ||
+        file.includes("/api/pw-static") ||
+        file.includes("corsproxy-bppd.onrender.com") ||
+        file.startsWith("blob:") ||
+        file.startsWith("file:") ||
+        file.startsWith("capacitor:") ||
+        file.includes("/_capacitor_file_/") ||
+        file.startsWith("/sw-pdf/");
+      if (!isAlreadyProxiedOrLocal && file.includes("static.pw.live")) {
+        const stripped = file.replace(/^https?:\/\/static\.pw\.live\/?/, "").trim();
+        if (stripped.length > 5) {
+          file = `https://nextbridgeapi.adsbackend01.workers.dev/api/proxy?url=${encodeURIComponent(file)}`;
+        }
       }
     }
     validateFileURL(file);
@@ -788,6 +807,10 @@ const PDFViewerApplication = {
       ...apiParams,
       ...args
     };
+    if (params.url && typeof params.url === "string" && params.url.includes("/_capacitor_file_/")) {
+      params.disableRange = true;
+      params.disableStream = true;
+    }
     const loadingTask = (0, _pdfjsLib.getDocument)(params);
     this.pdfLoadingTask = loadingTask;
     loadingTask.onPassword = (updateCallback, reason) => {
@@ -811,45 +834,71 @@ const PDFViewerApplication = {
         return undefined;
       }
 
-      // Auto-fallback across proxies before giving up
-      if (args?.url && !args._hasRetriedFallback) {
-        let fallbackUrl = null;
-        if (args.url.includes("corsproxy-bppd.onrender.com")) {
+      // Auto-fallback across Cloudflare edge workers & Netlify proxy before giving up
+      const canFallbackProxy =
+        args?.url &&
+        typeof args.url === "string" &&
+        /^https?:\/\//i.test(args.url) &&
+        !args.url.includes("/_capacitor_file_/") &&
+        !args.url.includes("/sw-pdf/");
+      const triedUrls = Array.isArray(args?._triedProxyUrls) ? args._triedProxyUrls : [args?.url].filter(Boolean);
+
+      if (canFallbackProxy && triedUrls.length < 4) {
+        let originalTarget = args.url;
+        if (originalTarget.includes("workers.dev/api/proxy") || originalTarget.includes("/nt/api/proxy") || originalTarget.includes("corsproxy-bppd.onrender.com")) {
           try {
-            const parsed = new URL(args.url);
-            const originalTarget = parsed.searchParams.get("url");
-            if (originalTarget && originalTarget.includes("static.pw.live")) {
-              const rel = originalTarget.replace(/^https?:\/\/static\.pw\.live\/?/, "").trim();
-              if (rel && rel.length > 5) {
-                let isNative = false;
-                try {
-                  isNative = Boolean(
-                    window.Capacitor?.isNativePlatform?.() ||
-                    window.parent?.Capacitor?.isNativePlatform?.() ||
-                    window.location.protocol === "capacitor:" ||
-                    window.location.protocol === "ionic:" ||
-                    window.parent?.location?.protocol === "capacitor:"
-                  );
-                } catch (_) {}
-                fallbackUrl = isNative 
-                  ? `https://nextbridgeweb.netlify.app/api/pw-static/${rel}` 
-                  : `/api/pw-static/${rel}`;
-              }
-            }
+            const parsed = new URL(originalTarget);
+            const inner = parsed.searchParams.get("url");
+            if (inner) originalTarget = inner;
           } catch (_) {}
-        } else if (args.url.includes("/api/pw-static/")) {
-          try {
-            const rel = args.url.replace(/^.*\/api\/pw-static\/?/, "");
-            fallbackUrl = `https://corsproxy-bppd.onrender.com/proxy?url=${encodeURIComponent("https://static.pw.live/" + rel)}`;
-          } catch (_) {}
+        } else if (originalTarget.includes("/api/pw-static/")) {
+          const idx = originalTarget.indexOf("/api/pw-static/");
+          const rel = originalTarget.slice(idx + "/api/pw-static/".length).replace(/^\/+/, "");
+          if (rel) originalTarget = `https://static.pw.live/${rel}`;
         }
 
+        const candidates = [];
+        const cfWorkers = [
+          "https://nextbridgeapi.adsbackend01.workers.dev",
+          "https://nextbridgeapi.adsbackend02.workers.dev",
+          "https://nextbridgeapi.adsbackend03.workers.dev",
+          "https://nextbridgeapi.adsbackend04.workers.dev",
+          "https://nextbridgeapi.adsbackend05.workers.dev",
+          "https://nextbridgeapi.adsbackend06.workers.dev",
+        ];
+        if (originalTarget.startsWith("http")) {
+          for (const gw of cfWorkers) {
+            candidates.push(`${gw}/api/proxy?url=${encodeURIComponent(originalTarget)}`);
+          }
+        }
+        if (originalTarget.includes("static.pw.live")) {
+          const rel = originalTarget.replace(/^https?:\/\/static\.pw\.live\/?/, "").trim();
+          if (rel && rel.length > 5) {
+            let isNative = false;
+            try {
+              isNative = Boolean(
+                window.Capacitor?.isNativePlatform?.() ||
+                window.parent?.Capacitor?.isNativePlatform?.() ||
+                window.location.protocol === "capacitor:" ||
+                window.location.protocol === "ionic:" ||
+                window.parent?.location?.protocol === "capacitor:"
+              );
+            } catch (_) {}
+            if (!isNative && window.location.origin.startsWith("http")) {
+              candidates.push(`${window.location.origin}/api/pw-static/${rel}`);
+            }
+            candidates.push(`https://nextbridgeweb.netlify.app/api/pw-static/${rel}`);
+          }
+        }
+
+        const fallbackUrl = candidates.find(c => c && !triedUrls.includes(c));
         if (fallbackUrl && fallbackUrl !== args.url) {
           console.warn("[PDF.js Viewer] Primary URL failed, retrying with fallback proxy:", fallbackUrl);
           return this.open({
             ...args,
             url: fallbackUrl,
-            _hasRetriedFallback: true
+            _triedProxyUrls: [...triedUrls, fallbackUrl],
+            _hasRetriedFallback: triedUrls.length >= 3,
           });
         }
       }

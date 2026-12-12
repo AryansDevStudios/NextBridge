@@ -5,6 +5,22 @@
  */
 
 import { CLOUDFLARE_WORKERS, getNextWorkerBase, getRotatedWorkers } from '../utils/workerPool';
+import {
+  getPdfProxyCandidatesForUrl,
+  isDirectPdfSourceUrl,
+  parseLxPdfParams,
+  unwrapProxiedPdfUrl,
+} from '../utils/pdfUrlHelpers';
+
+function extractAttachmentRawUrl(att) {
+  if (!att || typeof att !== 'object') return '';
+  if (att.baseUrl && att.key) {
+    return `${att.baseUrl.replace(/\/+$/, '')}/${att.key.replace(/^\/+/, '')}`;
+  }
+  if (att.baseUrl) return att.baseUrl;
+  if (att.url) return att.url;
+  return '';
+}
 
 const PW_GATEWAYS = [...CLOUDFLARE_WORKERS, 'https://nexthope-pw.space-z.ai'];
 
@@ -301,23 +317,14 @@ export const pwApiService = {
     const { onLiveUpdate, forceLive } = (typeof options === 'object' && options !== null) ? options : {};
 
     // Helper to safely resolve attachment URLs from PW responses
-    const isFullPdfUrl = (u) => {
-      if (!u || typeof u !== 'string') return false;
-      const stripped = u.replace(/^https?:\/\/static\.pw\.live\/?/, '').trim();
-      return stripped.length > 5 && (stripped.includes('.pdf') || stripped.includes('/'));
-    };
-
     const resolveAttachmentPdfUrl = (d) => {
       const homework = d.homeworkIds?.[0];
       const attach = homework?.attachmentIds?.[0] || d.attachmentIds?.[0];
       let rawUrl = '';
-      if (attach?.baseUrl && attach?.key) {
-        rawUrl = `${attach.baseUrl.replace(/\/+$/, '')}/${attach.key.replace(/^\/+/, '')}`;
-      } else if (attach?.baseUrl && isFullPdfUrl(attach.baseUrl)) {
-        rawUrl = attach.baseUrl;
-      } else if (attach?.url && isFullPdfUrl(attach.url)) {
-        rawUrl = attach.url;
-      } else if (d.fileUrl && isFullPdfUrl(d.fileUrl)) {
+      const attachRaw = extractAttachmentRawUrl(attach);
+      if (attachRaw && isDirectPdfSourceUrl(attachRaw)) {
+        rawUrl = attachRaw;
+      } else if (d.fileUrl && isDirectPdfSourceUrl(d.fileUrl)) {
         rawUrl = d.fileUrl;
       } else if (attach?.baseUrl && attach.baseUrl.includes('/api/lxpdf')) {
         rawUrl = attach.baseUrl;
@@ -562,31 +569,28 @@ export const pwApiService = {
   async resolvePdfUrl(item) {
     if (!item) return '';
 
-    const isFullPdfUrl = (u) => {
-      if (!u || typeof u !== 'string') return false;
-      const stripped = u.replace(/^https?:\/\/static\.pw\.live\/?/, '').trim();
-      return stripped.length > 5 && (stripped.includes('.pdf') || stripped.includes('/'));
-    };
-
-    // If item already has a verified direct static.pw.live URL or already proxied
-    if (item.directPdfUrl && isFullPdfUrl(item.directPdfUrl)) {
-      return toProxiedPdfUrl(item.directPdfUrl);
-    }
-    if (item.url && isFullPdfUrl(item.url)) {
-      return toProxiedPdfUrl(item.url);
+    const rawCandidates = [item.directPdfUrl, item.rawFileUrl, item.raw_file_url, item.url];
+    for (const candidate of rawCandidates) {
+      if (candidate && isDirectPdfSourceUrl(candidate)) {
+        return toProxiedPdfUrl(unwrapProxiedPdfUrl(candidate));
+      }
     }
 
-    const batchId = item.batchId;
-    const subjectId = item.subjectId;
-    const scheduleId = item.scheduleId || (typeof item.id === 'string' ? item.id.replace(/^(pdf_|dpp_)/, '') : '');
-    const attachId = item.attachmentId;
+    const lxParams = parseLxPdfParams(item.url || '');
+    const batchId = item.batchId || lxParams?.batchId || '';
+    const subjectId = item.subjectId || lxParams?.subjectId || '';
+    const scheduleId =
+      item.scheduleId ||
+      lxParams?.pdfId ||
+      (typeof item.id === 'string' ? item.id.replace(/^(pdf_|dpp_)/, '') : '');
+    const attachId = item.attachmentId || lxParams?.attachmentId || '';
 
     const cacheKey = `pdf_url:${batchId}:${scheduleId}:${attachId || 'default'}`;
     if (memoryCache.has(cacheKey)) {
       return memoryCache.get(cacheKey);
     }
 
-    // 1. Primary method: pw_sch_dtl (fastest direct database lookup with 100% reliability)
+    // 1. Primary method: pw_sch_dtl direct attachment lookup
     if (batchId && scheduleId && subjectId) {
       for (let attempt = 1; attempt <= 2; attempt++) {
         try {
@@ -596,14 +600,16 @@ export const pwApiService = {
             for (const hw of detail.homeworkIds) {
               if (Array.isArray(hw.attachmentIds)) {
                 for (const att of hw.attachmentIds) {
-                  // Prefer exact attachmentId match if known
-                  if (attachId && att._id === attachId && att.baseUrl) {
-                    matchedUrl = att.baseUrl;
+                  const raw = extractAttachmentRawUrl(att);
+                  if (!raw || !isDirectPdfSourceUrl(raw)) continue;
+                  if (attachId && att._id === attachId) {
+                    matchedUrl = raw;
                     break;
                   }
-                  // Otherwise pick first valid PDF url
-                  if (!matchedUrl && att.baseUrl && att.baseUrl.includes('.pdf')) {
-                    matchedUrl = att.baseUrl;
+                  if (!matchedUrl && raw.toLowerCase().includes('.pdf')) {
+                    matchedUrl = raw;
+                  } else if (!matchedUrl) {
+                    matchedUrl = raw;
                   }
                 }
               }
@@ -611,48 +617,62 @@ export const pwApiService = {
             }
 
             if (matchedUrl) {
-              const proxied = toProxiedPdfUrl(matchedUrl);
-              item.directPdfUrl = matchedUrl;
+              const unwrapped = unwrapProxiedPdfUrl(matchedUrl);
+              const proxied = toProxiedPdfUrl(unwrapped);
+              item.directPdfUrl = unwrapped;
               memoryCache.set(cacheKey, proxied);
               return proxied;
             }
           }
         } catch (err) {
           console.warn(`[pwApiService] pw_sch_dtl attempt ${attempt} failed:`, err.message);
-          if (attempt < 2) await new Promise(r => setTimeout(r, 400));
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 400));
         }
       }
     }
 
-    // 2. Secondary fallback: If item.url points to /api/lxpdf, try resolving the 302 redirect
-    if (item.url && item.url.includes('/api/lxpdf')) {
-      for (let attempt = 1; attempt <= 3; attempt++) {
+    // 2. Secondary fallback: resolve /api/lxpdf across rotated Cloudflare workers
+    if (batchId && subjectId && scheduleId) {
+      const qs = new URLSearchParams({
+        batchId: String(batchId),
+        subjectId: String(subjectId),
+        pdfId: String(scheduleId),
+        attachmentId: String(attachId || ''),
+        format: 'json',
+      }).toString();
+
+      for (const gw of getRotatedWorkers()) {
         try {
-          const res = await fetch(item.url, { redirect: 'manual' });
-          if (res.status === 302 || res.status === 301) {
-            const loc = res.headers.get('location');
-            if (loc) {
-              const proxied = toProxiedPdfUrl(loc);
-              item.directPdfUrl = loc;
+          const res = await fetch(`${gw}/pw/api/lxpdf?${qs}`, {
+            headers: { Range: 'bytes=0-63' },
+          });
+          const ctype = (res.headers.get('content-type') || '').toLowerCase();
+          if (ctype.includes('application/json')) {
+            const json = await res.json();
+            if (json?.success && json?.url && isDirectPdfSourceUrl(json.url)) {
+              const unwrapped = unwrapProxiedPdfUrl(json.url);
+              const proxied = toProxiedPdfUrl(unwrapped);
+              item.directPdfUrl = unwrapped;
               memoryCache.set(cacheKey, proxied);
               return proxied;
             }
-          } else if (res.ok && res.url && res.url.includes('static.pw.live')) {
-            const proxied = toProxiedPdfUrl(res.url);
-            memoryCache.set(cacheKey, proxied);
-            return proxied;
+          } else {
+            try { await res.body?.cancel?.(); } catch {}
+            const finalUnwrapped = unwrapProxiedPdfUrl(res.url || '');
+            if (res.ok && finalUnwrapped && isDirectPdfSourceUrl(finalUnwrapped)) {
+              const proxied = toProxiedPdfUrl(finalUnwrapped);
+              item.directPdfUrl = finalUnwrapped;
+              memoryCache.set(cacheKey, proxied);
+              return proxied;
+            }
           }
         } catch (err) {
-          console.warn(`[pwApiService] lxpdf fallback attempt ${attempt} failed:`, err.message);
+          console.warn(`[pwApiService] lxpdf fallback on ${gw} failed:`, err.message);
         }
-        await new Promise(r => setTimeout(r, 500 * attempt));
       }
     }
 
-    // 3. Final fallback: return original url through proxy if applicable
-    const fallback = toProxiedPdfUrl(item.url || '');
-    if (fallback) memoryCache.set(cacheKey, fallback);
-    return fallback;
+    return '';
   },
 
   /**
@@ -717,10 +737,6 @@ export const pwApiService = {
  */
 export function toProxiedPdfUrl(url) {
   if (!url || typeof url !== 'string') return '';
-  const stripped = url.replace(/^https?:\/\/static\.pw\.live\/?/, '').trim();
-  if (url.includes('static.pw.live') && stripped.length < 5) {
-    return ''; // Never proxy bare domain
-  }
   if (
     url.includes('workers.dev/api/proxy') ||
     url.startsWith('/api/pw-static') ||
@@ -729,12 +745,17 @@ export function toProxiedPdfUrl(url) {
     return url;
   }
 
-  if (url.includes('static.pw.live')) {
-    const baseUrl = getNextWorkerBase();
-    return `${baseUrl}/api/proxy?url=${encodeURIComponent(url)}`;
+  const targetUrl = unwrapProxiedPdfUrl(url);
+  if (!isDirectPdfSourceUrl(targetUrl)) {
+    return '';
   }
 
-  return url;
+  if (targetUrl.includes('static.pw.live')) {
+    const baseUrl = getNextWorkerBase();
+    return `${baseUrl}/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+  }
+
+  return targetUrl;
 }
 
 /**
@@ -744,59 +765,7 @@ export function toProxiedPdfUrl(url) {
  * Tier 3: Direct Fallback
  */
 export function getPdfProxyCandidates(url) {
-  if (!url || typeof url !== 'string') return [];
-  const rawUrl = url.trim();
-
-  let targetUrl = rawUrl;
-  if (
-    targetUrl.includes('/api/proxy?url=') ||
-    targetUrl.includes('/proxy/pdf?url=')
-  ) {
-    try {
-      const parsed = new URL(targetUrl);
-      const inner = parsed.searchParams.get('url');
-      if (inner) targetUrl = inner;
-    } catch (_) {}
-  }
-
-  const encodedTarget = encodeURIComponent(targetUrl);
-  const candidates = [];
-
-  if (targetUrl.includes('cloudfront.net')) {
-    candidates.push(targetUrl);
-  }
-
-  // ─── TIER 1: Rotated 6-Worker Cloudflare Edge Cluster ───
-  const cfWorkers = getRotatedWorkers();
-  for (const gw of cfWorkers) {
-    candidates.push(`${gw}/api/proxy?url=${encodedTarget}`);
-  }
-
-  if (targetUrl.includes('static.pw.live')) {
-    candidates.push(`${cfWorkers[0]}/api/lxpdf/${encodedTarget}`);
-  }
-
-  // ─── TIER 2: Netlify Edge Reverse Proxy CDN ───
-  if (targetUrl.includes('static.pw.live')) {
-    const relativePath = targetUrl.replace(/^https?:\/\/static\.pw\.live\/?/, '').trim();
-    if (relativePath && relativePath.length > 4) {
-      const isNative = typeof window !== 'undefined' && (
-        window.Capacitor?.isNativePlatform?.() ||
-        window.location.protocol === 'capacitor:' ||
-        window.location.protocol === 'ionic:'
-      );
-      if (isNative) {
-        candidates.push(`https://nextbridgeweb.netlify.app/api/pw-static/${relativePath}`);
-      } else {
-        const origin = (typeof window !== 'undefined' && window.location.origin) ? window.location.origin : '';
-        if (origin) candidates.push(`${origin}/api/pw-static/${relativePath}`);
-        candidates.push(`https://nextbridgeweb.netlify.app/api/pw-static/${relativePath}`);
-      }
-    }
-  }
-
-  candidates.push(targetUrl);
-  return Array.from(new Set(candidates.filter(Boolean)));
+  return getPdfProxyCandidatesForUrl(url, getRotatedWorkers());
 }
 
 /**
@@ -805,14 +774,7 @@ export function getPdfProxyCandidates(url) {
  */
 export function getNetlifyFallbackPdfUrl(url) {
   if (!url || typeof url !== 'string') return '';
-  let targetUrl = url;
-
-  if (url.includes('corsproxy-bppd.onrender.com') || url.includes('/api/proxy?url=')) {
-    try {
-      const parsed = new URL(url);
-      targetUrl = parsed.searchParams.get('url') || url;
-    } catch (_) {}
-  }
+  const targetUrl = unwrapProxiedPdfUrl(url);
 
   if (targetUrl.includes('static.pw.live')) {
     const relativePath = targetUrl.replace(/^https?:\/\/static\.pw\.live\/?/, '').trim();

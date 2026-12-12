@@ -6,6 +6,12 @@
  */
 
 import { getNextWorkerBase, getRotatedWorkers } from '../utils/workerPool';
+import {
+  getPdfProxyCandidatesForUrl,
+  isDirectPdfSourceUrl,
+  isUnresolvedDynamicPdfUrl,
+  unwrapProxiedPdfUrl,
+} from '../utils/pdfUrlHelpers';
 
 const folderCache = new Map();
 const videoCache = new Map();
@@ -147,8 +153,18 @@ export const ntApiService = {
     const contentId = typeof itemOrId === 'object' ? (itemOrId.contentId || itemOrId.id) : itemOrId;
     const crsId = typeof itemOrId === 'object' ? (itemOrId.courseId || itemOrId.course_id || courseId) : courseId;
 
-    if (typeof itemOrId === 'object' && itemOrId.url && itemOrId.url.includes('cloudfront.net') && itemOrId.url.toLowerCase().includes('.pdf')) {
-      return itemOrId.url;
+    if (typeof itemOrId === 'object' && itemOrId) {
+      const rawCandidates = [
+        itemOrId.directPdfUrl,
+        itemOrId.rawFileUrl,
+        itemOrId.raw_file_url,
+        itemOrId.url,
+      ];
+      for (const candidate of rawCandidates) {
+        if (candidate && isDirectPdfSourceUrl(candidate)) {
+          return unwrapProxiedPdfUrl(candidate);
+        }
+      }
     }
 
     if (!contentId || !crsId) {
@@ -160,10 +176,10 @@ export const ntApiService = {
       courseId: String(crsId),
     });
     const { json } = await fetchFromNtCluster(`/api/resolve-pdf?${params.toString()}`, 12000);
-    if (!json?.url) {
-      throw new Error(json?.error || json?.message || 'EduVibe did not return a PDF URL');
+    if (!json?.url || isUnresolvedDynamicPdfUrl(json.url)) {
+      throw new Error(json?.error || json?.message || 'EduVibe did not return a direct PDF URL');
     }
-    return json.url;
+    return unwrapProxiedPdfUrl(json.url);
   },
 
   /**
@@ -171,7 +187,13 @@ export const ntApiService = {
    */
   toProxiedUrl(targetUrl) {
     if (!targetUrl) return '';
-    return `${getNextWorkerBase()}/nt/api/proxy?url=${encodeURIComponent(targetUrl)}`;
+    const unwrapped = unwrapProxiedPdfUrl(targetUrl);
+    if (!unwrapped || !/^https?:\/\//i.test(unwrapped)) return targetUrl;
+    return `${getNextWorkerBase()}/nt/api/proxy?url=${encodeURIComponent(unwrapped)}`;
+  },
+
+  getPdfProxyCandidates(targetUrl) {
+    return getPdfProxyCandidatesForUrl(targetUrl, getRotatedWorkers());
   },
 
   clearCache() {

@@ -50,7 +50,7 @@ import {
 } from '../utils/batchConfig';
 import { pwApiService } from '../services/PwApiService';
 import { ntApiService } from '../services/NtApiService';
-import { Filesystem, Directory } from '@capacitor/filesystem';
+import { isDirectPdfSourceUrl } from '../utils/pdfUrlHelpers';
 import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import { Network } from '@capacitor/network';
@@ -156,6 +156,8 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [showStorageModal, setShowStorageModal] = useState(false);
   const [deleteModalItem, setDeleteModalItem] = useState(null);
+  const [isDeletingDownload, setIsDeletingDownload] = useState(false);
+  const [isCleaningFinished, setIsCleaningFinished] = useState(false);
   const [blockedDownloadItem, setBlockedDownloadItem] = useState(null);
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheClearToast, setCacheClearToast] = useState('');
@@ -382,11 +384,17 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
     }
   }, [activeTab, allowedSections.courses, allowedSections.textbooks, allowedSections.pyqs, isClass10]);
 
+  const lastDlSigRef = useRef(null);
+
   // Subscribe to central download manager
   useEffect(() => {
     return downloadManager.subscribe((st) => {
       setMgrState(st);
-      loadDownloadedLectures();
+      const rawDl = localStorage.getItem('downloaded_lectures') || '';
+      if (lastDlSigRef.current !== rawDl) {
+        lastDlSigRef.current = rawDl;
+        loadDownloadedLectures();
+      }
     });
   }, []);
 
@@ -635,11 +643,16 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
   }, [downloadedLectures, localRecents]);
 
   const handleCleanFinishedVideos = async () => {
-    if (finishedDownloadedVideos.length === 0) return;
-    for (const vid of finishedDownloadedVideos) {
-      await downloadManager.deleteDownload(vid.id);
+    if (isCleaningFinished || finishedDownloadedVideos.length === 0) return;
+    setIsCleaningFinished(true);
+    try {
+      for (const vid of finishedDownloadedVideos) {
+        await downloadManager.deleteDownload(vid.id);
+      }
+      loadDownloadedLectures();
+    } finally {
+      setIsCleaningFinished(false);
     }
-    loadDownloadedLectures();
   };
 
   const subInfo = useMemo(() => {
@@ -714,12 +727,15 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
   }, [normalizedDownloads, searchQuery]);
 
   const confirmDelete = async () => {
-    if (!deleteModalItem) return;
-    await downloadManager.deleteDownload(deleteModalItem.id);
-    const updated = downloadedLectures.filter(d => String(d.id) !== String(deleteModalItem.id));
-    setDownloadedLectures(updated);
-    localStorage.setItem('downloaded_lectures', JSON.stringify(updated));
-    setDeleteModalItem(null);
+    if (!deleteModalItem || isDeletingDownload) return;
+    setIsDeletingDownload(true);
+    try {
+      await downloadManager.deleteDownload(deleteModalItem.id);
+      loadDownloadedLectures();
+      setDeleteModalItem(null);
+    } finally {
+      setIsDeletingDownload(false);
+    }
   };
 
   // Refs for tracking navigation state without closure lag
@@ -1206,7 +1222,16 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
     }
 
     updateUrlParams({ play: item.id, type: item.type || 'video' });
-    setPlayingVideo(item);
+    if (item.type === 'pdf') {
+      const resolvedCourseId = item.courseId || item.course_id || courseData?.course_id || activeBatchId;
+      setPlayingVideo({
+        ...item,
+        courseId: resolvedCourseId,
+        course_id: item.course_id || resolvedCourseId,
+      });
+    } else {
+      setPlayingVideo(item);
+    }
   };
 
   const handlePlayDownloaded = async (item) => {
@@ -1228,13 +1253,18 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
       } catch (e) {
         console.warn('Failed to resolve local PDF uri:', e);
       }
+      const canonicalRemote =
+        item.resolvedSourceUrl ||
+        (item.url && isDirectPdfSourceUrl(item.url) ? item.url : '');
       setPlayingVideo({
         id: item.id,
         title: item.title,
         type: 'pdf',
         url: pdfUrl,
+        resolvedSourceUrl: canonicalRemote,
         path: item.path,
         source: item.source,
+        courseId: item.courseId || item.course_id,
         subject_name: item.subject_name || item.subjectName,
         book_title: item.book_title,
         chapter_title: item.chapter_title,
@@ -1274,17 +1304,11 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
   const handleDeleteDownload = async (item, e) => {
     if (e) e.stopPropagation();
     try {
-      await Filesystem.rmdir({
-        path: `downloads/${item.id}`,
-        directory: Directory.Data,
-        recursive: true
-      });
+      await downloadManager.deleteDownload(item.id);
     } catch (err) {
-      console.warn('Failed to delete download folder:', err);
+      console.warn('Failed to delete download:', err);
     }
-    const updated = downloadedLectures.filter(d => String(d.id) !== String(item.id));
-    setDownloadedLectures(updated);
-    localStorage.setItem('downloaded_lectures', JSON.stringify(updated));
+    loadDownloadedLectures();
   };
 
   const handleSaveDownloadedVideo = async (item, e) => {
@@ -3364,8 +3388,11 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                             return;
                           }
                           try {
+                            const resolvedCourseId = item.courseId || item.course_id || courseData?.course_id || activeBatchId;
                             await downloadManager.downloadPdf({
                               ...item,
+                              courseId: resolvedCourseId,
+                              course_id: resolvedCourseId,
                               subject_name: item.subject_name || (currentFolder && currentFolder.title) || 'Class Notes',
                               folder_path: item.folder_path || ''
                             });
@@ -3782,19 +3809,20 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                 </div>
                 <button
                   onClick={handleCleanFinishedVideos}
+                  disabled={isCleaningFinished}
                   style={{
-                    background: '#22c55e',
+                    background: isCleaningFinished ? '#86efac' : '#22c55e',
                     color: '#000',
                     border: 'none',
                     borderRadius: '6px',
                     padding: '6px 12px',
                     fontSize: '0.78rem',
                     fontWeight: 700,
-                    cursor: 'pointer',
+                    cursor: isCleaningFinished ? 'not-allowed' : 'pointer',
                     whiteSpace: 'nowrap'
                   }}
                 >
-                  Clean Now
+                  {isCleaningFinished ? 'Cleaning...' : 'Clean Now'}
                 </button>
               </div>
             )}
@@ -4028,7 +4056,7 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
 
       {/* Delete Confirmation Modal */}
       {deleteModalItem && (
-        <div className="modal-backdrop" onClick={() => setDeleteModalItem(null)}>
+        <div className="modal-backdrop" onClick={() => { if (!isDeletingDownload) setDeleteModalItem(null); }}>
           <div className="delete-modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '14px' }}>
               <div style={{ background: 'rgba(239, 68, 68, 0.15)', color: '#ef4444', padding: '10px', borderRadius: '50%' }}>
@@ -4050,7 +4078,8 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
               <button
-                onClick={() => setDeleteModalItem(null)}
+                onClick={() => { if (!isDeletingDownload) setDeleteModalItem(null); }}
+                disabled={isDeletingDownload}
                 style={{
                   background: 'transparent',
                   border: '1px solid var(--border-color)',
@@ -4059,13 +4088,15 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                   borderRadius: '6px',
                   fontSize: '0.85rem',
                   fontWeight: 600,
-                  cursor: 'pointer'
+                  cursor: isDeletingDownload ? 'not-allowed' : 'pointer',
+                  opacity: isDeletingDownload ? 0.5 : 1
                 }}
               >
                 Cancel
               </button>
               <button
                 onClick={confirmDelete}
+                disabled={isDeletingDownload}
                 style={{
                   background: '#ef4444',
                   border: 'none',
@@ -4074,14 +4105,15 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
                   borderRadius: '6px',
                   fontSize: '0.85rem',
                   fontWeight: 600,
-                  cursor: 'pointer',
+                  cursor: isDeletingDownload ? 'not-allowed' : 'pointer',
+                  opacity: isDeletingDownload ? 0.7 : 1,
                   display: 'flex',
                   alignItems: 'center',
                   gap: '6px'
                 }}
               >
-                <Trash2 size={15} />
-                <span>Delete</span>
+                {isDeletingDownload ? <Loader2 size={15} className="spin-icon" /> : <Trash2 size={15} />}
+                <span>{isDeletingDownload ? 'Deleting...' : 'Delete'}</span>
               </button>
             </div>
           </div>

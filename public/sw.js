@@ -5,7 +5,7 @@
  * - Network-first for API, cache-first for static assets
  */
 
-const CACHE_VERSION = 'nb-v3.5.10';
+const CACHE_VERSION = 'nb-v3.5.11';
 const SHELL_CACHE  = `${CACHE_VERSION}-shell`;
 const API_CACHE    = `${CACHE_VERSION}-api`;
 
@@ -48,13 +48,58 @@ function openCapacitorDB() {
 async function readFromCapacitorFS(idbPath) {
   // idbPath = /DATA/downloads/{itemId}/{filename}
   const db    = await openCapacitorDB();
-  const tx    = db.transaction([IDB_STORE], 'readonly');
-  const store = tx.objectStore(IDB_STORE);
-  return new Promise((resolve, reject) => {
-    const req = store.get(idbPath);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror   = () => reject(req.error);
-  });
+  try {
+    const tx    = db.transaction([IDB_STORE], 'readonly');
+    const store = tx.objectStore(IDB_STORE);
+    return await new Promise((resolve, reject) => {
+      const req = store.get(idbPath);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror   = () => reject(req.error);
+    });
+  } finally {
+    try { db.close(); } catch {}
+  }
+}
+
+async function readFromOpfs(itemId, filename) {
+  try {
+    if (!self.navigator?.storage?.getDirectory) return null;
+    const root = await self.navigator.storage.getDirectory();
+    const downloadsDir = await root.getDirectoryHandle('downloads', { create: false });
+    const itemDir = await downloadsDir.getDirectoryHandle(String(itemId), { create: false });
+    const fileHandle = await itemDir.getFileHandle(String(filename), { create: false });
+    return await fileHandle.getFile();
+  } catch {
+    return null;
+  }
+}
+
+async function resolveOfflineMedia(itemId, filename) {
+  const safeId = decodeURIComponent(itemId);
+  const safeName = decodeURIComponent(filename);
+  const opfsFile = await readFromOpfs(safeId, safeName);
+  if (opfsFile) {
+    return { kind: 'blob', blob: opfsFile };
+  }
+  const entry = await readFromCapacitorFS(`/DATA/downloads/${safeId}/${safeName}`);
+  if (entry && entry.content !== undefined && entry.content !== null) {
+    if (entry.content instanceof Blob) {
+      return { kind: 'blob', blob: entry.content };
+    }
+    return { kind: 'raw', content: entry.content };
+  }
+  return null;
+}
+
+function buildSwAttachmentHeader(rawName) {
+  const cleaned = String(rawName || 'document.pdf')
+    .replace(/[\\/:*?"<>|\r\n\0]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140) || 'document.pdf';
+  const ensured = cleaned.toLowerCase().endsWith('.pdf') ? cleaned : `${cleaned}.pdf`;
+  const asciiFallback = ensured.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(ensured)}`;
 }
 
 // base64 string → Uint8Array
@@ -134,9 +179,14 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
 
-  // 1. HLS segment requests: /sw-hls/{itemId}/{filename}
+  // 1. HLS segment & offline PDF requests: /sw-hls/{itemId}/{filename}, /sw-pdf/{itemId}/{filename}
   if (url.pathname.startsWith('/sw-hls/')) {
     event.respondWith(handleHlsRequest(url.pathname));
+    return;
+  }
+
+  if (url.pathname.startsWith('/sw-pdf/')) {
+    event.respondWith(handlePdfRequest(request, url));
     return;
   }
 
@@ -166,7 +216,7 @@ self.addEventListener('fetch', (event) => {
   // Just let it fall through normally
 });
 
-// ─── Handler: HLS segment from Capacitor IndexedDB ────────────────────────────
+// ─── Handler: HLS segment from OPFS / Capacitor IndexedDB ─────────────────────
 async function handleHlsRequest(pathname) {
   // pathname: /sw-hls/{itemId}/{filename}
   const parts    = pathname.split('/').filter(Boolean); // ['sw-hls', itemId, filename]
@@ -177,23 +227,39 @@ async function handleHlsRequest(pathname) {
     return new Response('Bad HLS path', { status: 400 });
   }
 
-  const idbPath = `/DATA/downloads/${itemId}/${filename}`;
-
   try {
-    const entry = await readFromCapacitorFS(idbPath);
-
-    if (!entry || !entry.content) {
-      return new Response(`Segment not found: ${idbPath}`, { status: 404 });
+    const resolved = await resolveOfflineMedia(itemId, filename);
+    if (!resolved) {
+      return new Response(`Segment not found: /DATA/downloads/${itemId}/${filename}`, { status: 404 });
     }
 
-    // content is base64 string (from DownloadTask.arrayBufferToBase64)
     const mimeType = filename.endsWith('.m3u8')
       ? 'application/vnd.apple.mpegurl'
       : 'video/mp2t';
 
+    if (resolved.kind === 'blob') {
+      if (filename.endsWith('.m3u8')) {
+        const text = await resolved.blob.text();
+        return new Response(text, {
+          status: 200,
+          headers: {
+            'Content-Type': mimeType,
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      }
+      return new Response(resolved.blob, {
+        status: 200,
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(resolved.blob.size),
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    }
+
     if (filename.endsWith('.m3u8')) {
-      // For the playlist, content is utf-8 text stored via encoding: 'utf8'
-      const text = typeof entry.content === 'string' ? entry.content : '';
+      const text = typeof resolved.content === 'string' ? resolved.content : '';
       return new Response(text, {
         status: 200,
         headers: {
@@ -203,8 +269,7 @@ async function handleHlsRequest(pathname) {
       });
     }
 
-    // Binary segment — stored as base64
-    const bytes = base64ToUint8Array(entry.content);
+    const bytes = base64ToUint8Array(resolved.content);
     return new Response(bytes, {
       status: 200,
       headers: {
@@ -216,6 +281,103 @@ async function handleHlsRequest(pathname) {
   } catch (err) {
     console.error('[SW] HLS read error:', err);
     return new Response(`SW error: ${err.message}`, { status: 500 });
+  }
+}
+
+// ─── Handler: Offline PDF streaming with HTTP 206 Range support ───────────────
+async function handlePdfRequest(request, url) {
+  const parts = url.pathname.split('/').filter(Boolean); // ['sw-pdf', itemId, filename]
+  const itemId = parts[1];
+  const filename = parts[2] || `document_${itemId || 'file'}.pdf`;
+
+  if (!itemId) {
+    return new Response('Bad PDF path', { status: 400 });
+  }
+
+  try {
+    const resolved = await resolveOfflineMedia(itemId, filename);
+    if (!resolved) {
+      return new Response('Offline PDF not found', { status: 404 });
+    }
+
+    let pdfBlob = null;
+    if (resolved.kind === 'blob') {
+      pdfBlob = resolved.blob;
+    } else if (typeof resolved.content === 'string') {
+      const bytes = base64ToUint8Array(resolved.content);
+      pdfBlob = new Blob([bytes], { type: 'application/pdf' });
+    }
+
+    if (!pdfBlob || pdfBlob.size === 0) {
+      return new Response('Offline PDF empty', { status: 404 });
+    }
+
+    const totalSize = pdfBlob.size;
+    const baseHeaders = {
+      'Content-Type': 'application/pdf',
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Disposition',
+    };
+    if (url.searchParams.get('download') === '1') {
+      baseHeaders['Content-Disposition'] = buildSwAttachmentHeader(
+        url.searchParams.get('filename') || filename
+      );
+    }
+
+    const rangeHeader = request.headers.get('range');
+    if (rangeHeader && rangeHeader.startsWith('bytes=')) {
+      const spec = rangeHeader.slice('bytes='.length).split(',')[0].trim();
+      const dashIdx = spec.indexOf('-');
+      if (dashIdx !== -1) {
+        const startStr = spec.slice(0, dashIdx).trim();
+        const endStr = spec.slice(dashIdx + 1).trim();
+        let start = 0;
+        let end = totalSize - 1;
+
+        if (!startStr && endStr) {
+          const suffix = Number(endStr);
+          if (Number.isFinite(suffix) && suffix > 0) {
+            start = Math.max(0, totalSize - suffix);
+          }
+        } else {
+          start = Number(startStr);
+          end = endStr ? Math.min(Number(endStr), totalSize - 1) : totalSize - 1;
+        }
+
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize || end < start) {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              ...baseHeaders,
+              'Content-Range': `bytes */${totalSize}`,
+            },
+          });
+        }
+
+        const chunk = pdfBlob.slice(start, end + 1, 'application/pdf');
+        return new Response(request.method === 'HEAD' ? null : chunk, {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+            'Content-Length': String(chunk.size),
+          },
+        });
+      }
+    }
+
+    return new Response(request.method === 'HEAD' ? null : pdfBlob, {
+      status: 200,
+      headers: {
+        ...baseHeaders,
+        'Content-Length': String(totalSize),
+      },
+    });
+  } catch (err) {
+    console.error('[SW] PDF read error:', err);
+    return new Response(`SW PDF error: ${err.message}`, { status: 500 });
   }
 }
 

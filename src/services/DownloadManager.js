@@ -1,7 +1,24 @@
 import { Filesystem, Directory } from '@capacitor/filesystem';
 import { Capacitor, registerPlugin } from '@capacitor/core';
-import { pwApiService, toProxiedPdfUrl, getNetlifyFallbackPdfUrl } from './PwApiService';
+import { pwApiService } from './PwApiService';
 import { ntApiService } from './NtApiService';
+import { getRotatedWorkers } from '../utils/workerPool';
+import {
+  buildWorkerAttachmentDownloadUrl,
+  getPdfProxyCandidatesForUrl,
+  isDirectPdfSourceUrl,
+  parseLxPdfParams,
+  probePdfUrlCandidate,
+  unwrapProxiedPdfUrl,
+} from '../utils/pdfUrlHelpers';
+import {
+  deleteWebDownloadStorage,
+  readWebDownloadBlob,
+  readWebDownloadText,
+  streamResponseToWebPdf,
+  writeWebSegmentBlob,
+  writeWebTextFile,
+} from '../utils/webDownloadStorage';
 import {
   base64ToUint8Array,
   getDescriptiveVideoFileName,
@@ -249,6 +266,8 @@ class DownloadManagerService {
   constructor() {
     this.activeDownloads = new Map(); // id -> DownloadTask or NativeTaskProxy
     this.activeVideoExports = new Map(); // id -> { id, fileName, percent, completed, total }
+    this.localPdfObjectUrls = new Map(); // id -> cached blob: URL (revoked on delete/update)
+    this.pendingDeletes = new Map(); // id -> in-flight deletion Promise
     this.queuedDownloads = []; // items waiting for slot
     this.listeners = new Set();
     this.maxConcurrentVideos = 3;
@@ -690,11 +709,114 @@ class DownloadManagerService {
     });
   }
 
+  revokeLocalPdfObjectUrl(itemId) {
+    const strId = String(itemId);
+    const cachedUrl = this.localPdfObjectUrls.get(strId);
+    if (cachedUrl) {
+      try {
+        URL.revokeObjectURL(cachedUrl);
+      } catch (_) {}
+      this.localPdfObjectUrls.delete(strId);
+    }
+  }
+
+  async resolveCanonicalPdfUrl(item) {
+    if (!item || typeof item !== 'object') {
+      throw new Error('Invalid PDF item');
+    }
+
+    const candidates = [
+      item.resolvedSourceUrl,
+      item.directPdfUrl,
+      item.rawFileUrl,
+      item.raw_file_url,
+      item.url,
+    ];
+    for (const candidate of candidates) {
+      if (candidate && isDirectPdfSourceUrl(candidate)) {
+        return unwrapProxiedPdfUrl(candidate);
+      }
+    }
+
+    const rawUrl = String(item.url || '');
+    const isPw = Boolean(
+      item.isDynamicPw ||
+      parseLxPdfParams(rawUrl) ||
+      (item.batchId && item.subjectId) ||
+      String(item.source || '').toLowerCase() === 'pw' ||
+      rawUrl.includes('lxpdf') ||
+      rawUrl.includes('space-z.ai')
+    );
+
+    if (isPw) {
+      const resolvedPw = await pwApiService.resolvePdfUrl(item);
+      const unwrappedPw = unwrapProxiedPdfUrl(resolvedPw);
+      if (isDirectPdfSourceUrl(unwrappedPw)) {
+        return unwrappedPw;
+      }
+    }
+
+    const isNt = Boolean(
+      item.isDynamicNt ||
+      item.needsResolve ||
+      rawUrl.includes('/dl/r/') ||
+      ((item.contentId || item.id) && (item.courseId || item.course_id))
+    );
+
+    if (isNt) {
+      const resolvedNt = await ntApiService.resolvePdfUrl(item);
+      const unwrappedNt = unwrapProxiedPdfUrl(resolvedNt);
+      if (isDirectPdfSourceUrl(unwrappedNt)) {
+        return unwrappedNt;
+      }
+    }
+
+    throw new Error('Could not resolve a direct PDF link for this document.');
+  }
+
+  async _removeLocalDownloadFiles(strId) {
+    this.revokeLocalPdfObjectUrl(strId);
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await DownloadService.deleteDownload({ id: strId });
+      } catch (e) {}
+      try {
+        await Filesystem.rmdir({
+          path: `downloads/${strId}`,
+          directory: Directory.Data,
+          recursive: true,
+        });
+      } catch (e) {}
+      try {
+        const regFile = await Filesystem.readFile({
+          path: 'downloads/registry.json',
+          directory: Directory.Data,
+          encoding: 'utf8',
+        });
+        const reg = JSON.parse(regFile.data || '[]');
+        const filtered = reg.filter((r) => String(r.id) !== strId);
+        if (filtered.length !== reg.length) {
+          await Filesystem.writeFile({
+            path: 'downloads/registry.json',
+            data: JSON.stringify(filtered),
+            directory: Directory.Data,
+            encoding: 'utf8',
+          });
+        }
+      } catch (_) {}
+      return;
+    }
+
+    await deleteWebDownloadStorage(strId);
+  }
+
   async cancelDownload(itemId) {
     const strId = String(itemId);
     if (Capacitor.isNativePlatform()) {
       DownloadService.cancelDownload({ id: strId }).catch(() => {});
       this.activeDownloads.delete(strId);
+      await this._removeLocalDownloadFiles(strId).catch(() => {});
       this.notify();
       return;
     }
@@ -707,38 +829,40 @@ class DownloadManagerService {
       this.queuedDownloads = this.queuedDownloads.filter(q => String(q.item.id) !== strId);
     }
 
-    try {
-      await Filesystem.rmdir({
-        path: `downloads/${strId}`,
-        directory: Directory.Data,
-        recursive: true
-      });
-    } catch (e) {}
-
+    await this._removeLocalDownloadFiles(strId).catch(() => {});
     this.checkQueue();
     this.notify();
   }
 
   async deleteDownload(itemId) {
     const strId = String(itemId);
-    if (Capacitor.isNativePlatform()) {
-      try {
-        await DownloadService.deleteDownload({ id: strId });
-      } catch (e) {}
+    if (this.pendingDeletes.has(strId)) {
+      return this.pendingDeletes.get(strId);
     }
 
-    try {
-      await Filesystem.rmdir({
-        path: `downloads/${strId}`,
-        directory: Directory.Data,
-        recursive: true
-      });
-    } catch (e) {}
+    const deletePromise = (async () => {
+      const task = this.activeDownloads.get(strId);
+      if (task && typeof task.cancel === 'function') {
+        task.cancel();
+        this.activeDownloads.delete(strId);
+      }
+      this.queuedDownloads = this.queuedDownloads.filter((q) => String(q.item.id) !== strId);
 
-    const local = JSON.parse(localStorage.getItem('downloaded_lectures') || '[]');
-    const updated = local.filter(d => String(d.id) !== strId);
-    localStorage.setItem('downloaded_lectures', JSON.stringify(updated));
-    this.notify();
+      await this._removeLocalDownloadFiles(strId);
+
+      const local = JSON.parse(localStorage.getItem('downloaded_lectures') || '[]');
+      const updated = local.filter(d => String(d.id) !== strId);
+      localStorage.setItem('downloaded_lectures', JSON.stringify(updated));
+      this.checkQueue();
+      this.notify();
+    })();
+
+    this.pendingDeletes.set(strId, deletePromise);
+    try {
+      await deletePromise;
+    } finally {
+      this.pendingDeletes.delete(strId);
+    }
   }
 
   onTaskCompleted(itemId, task) {
@@ -795,96 +919,189 @@ class DownloadManagerService {
     const fileName = `document_${strId}.pdf`;
     const folderDir = `downloads/${strId}`;
     const filePath = `${folderDir}/${fileName}`;
+    const webAbortController = new AbortController();
 
     const proxy = new NativeTaskProxy({
       id: strId,
       title: item.title || 'PDF Document',
       quality: 'PDF',
-      percent: 10,
+      percent: 5,
       downloadedBytes: 0,
       totalBytes: 0,
-      status: 'downloading'
+      status: 'downloading',
     });
+    proxy.cancel = () => {
+      webAbortController.abort();
+    };
     this.activeDownloads.set(strId, proxy);
     this.notify();
 
     try {
       let sizeBytes = 0;
-      let targetUrl = item.url;
-
-      // Automatically resolve dynamic PW / lxpdf / static.pw.live URLs
-      if (item.isDynamicPw || (targetUrl || '').includes('lxpdf') || (targetUrl || '').includes('space-z.ai') || (targetUrl || '').includes('static.pw.live')) {
-        try {
-          const resolved = await pwApiService.resolvePdfUrl(item);
-          if (resolved) targetUrl = resolved;
-        } catch (e) {
-          console.warn('[DownloadManager] Dynamic PDF resolution error:', e);
-        }
-      } else if (item.isDynamicNt || item.needsResolve || (targetUrl || '').includes('/dl/r/') || (!targetUrl && (item.contentId || item.id))) {
-        targetUrl = await ntApiService.resolvePdfUrl(item);
+      const sourceUrl = await this.resolveCanonicalPdfUrl(item);
+      const candidates = getPdfProxyCandidatesForUrl(sourceUrl, getRotatedWorkers());
+      if (candidates.length === 0) {
+        throw new Error('No downloadable PDF candidate URL found.');
       }
-      targetUrl = toProxiedPdfUrl(targetUrl);
-
-      const fetchBlobWithRetry = async (url) => {
-        let lastErr;
-        const candidates = [url];
-        const fallback = getNetlifyFallbackPdfUrl(url);
-        if (fallback && fallback !== url) {
-          candidates.push(fallback);
-        }
-
-        for (const candidateUrl of candidates) {
-          for (let attempt = 1; attempt <= 2; attempt++) {
-            try {
-              const res = await fetch(candidateUrl);
-              if (res.ok) return await res.blob();
-              throw new Error(`HTTP ${res.status}`);
-            } catch (e) {
-              lastErr = e;
-              if (attempt < 2) await new Promise(r => setTimeout(r, 500));
-            }
-          }
-        }
-        throw lastErr;
-      };
 
       if (Capacitor.isNativePlatform()) {
         await Filesystem.mkdir({
           path: folderDir,
           directory: Directory.Data,
-          recursive: true
+          recursive: true,
         }).catch(() => {});
 
-        const blob = await fetchBlobWithRetry(targetUrl);
-        sizeBytes = blob.size;
+        let progressListener = null;
+        let fsProgressListener = null;
+        let lastErr = null;
+        let downloaded = false;
 
-        proxy.percent = 60;
-        proxy.downloadedBytes = sizeBytes;
-        proxy.totalBytes = sizeBytes;
-        this.notify();
+        try {
+          try {
+            progressListener = await DownloadService.addListener('downloadPdfProgress', (ev) => {
+              if (String(ev?.id || '') !== strId) return;
+              proxy.downloadedBytes = Number(ev.downloadedBytes || 0);
+              proxy.totalBytes = Number(ev.totalBytes || 0);
+              if (typeof ev.percent === 'number' && ev.percent >= 0) {
+                proxy.percent = Math.min(99, Math.max(5, Math.round(ev.percent)));
+              }
+              this.notify();
+            });
+          } catch (_) {}
 
-        const base64Data = await new Promise((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onloadend = () => {
-            const result = reader.result;
-            const base64 = typeof result === 'string' && result.includes(',') ? result.split(',')[1] : result;
-            resolve(base64);
-          };
-          reader.onerror = reject;
-          reader.readAsDataURL(blob);
-        });
+          for (const candidateUrl of candidates) {
+            if (webAbortController.signal.aborted) {
+              throw new Error('Download cancelled');
+            }
+            try {
+              const nativeRes = await DownloadService.downloadPdfFile({
+                id: strId,
+                url: candidateUrl,
+                path: filePath,
+              });
+              if (nativeRes?.sizeBytes >= 64) {
+                sizeBytes = Number(nativeRes.sizeBytes);
+                downloaded = true;
+                break;
+              }
+              const stat = await Filesystem.stat({ path: filePath, directory: Directory.Data });
+              if (stat?.size >= 64) {
+                sizeBytes = Number(stat.size);
+                downloaded = true;
+                break;
+              }
+              throw new Error('Native PDF download produced empty file');
+            } catch (nativeErr) {
+              const errMsg = String(nativeErr?.message || nativeErr || '');
+              const isUnimplemented =
+                nativeErr?.code === 'UNIMPLEMENTED' ||
+                errMsg.toLowerCase().includes('not implemented') ||
+                errMsg.toLowerCase().includes('unimplemented');
 
-        await Filesystem.writeFile({
-          path: filePath,
-          data: base64Data,
-          directory: Directory.Data
-        });
+              if (!isUnimplemented) {
+                lastErr = nativeErr;
+                continue;
+              }
+
+              // Fallback for existing APK v3.4.1 OTA builds: native Filesystem.downloadFile
+              // streams directly on a background IO thread without JS heap or base64 overhead.
+              try {
+                const probe = await probePdfUrlCandidate(candidateUrl, {
+                  signal: webAbortController.signal,
+                  preferHeadFirst: true,
+                });
+                if (!probe.ok) {
+                  throw new Error(probe.reason || 'Invalid PDF response');
+                }
+
+                if (!fsProgressListener) {
+                  try {
+                    fsProgressListener = await Filesystem.addListener('progress', (ev) => {
+                      if (!ev?.url || ev.url !== candidateUrl) return;
+                      proxy.downloadedBytes = Number(ev.bytes || 0);
+                      proxy.totalBytes = Number(ev.contentLength || probe.contentLength || 0);
+                      if (proxy.totalBytes > 0) {
+                        proxy.percent = Math.min(99, Math.max(5, Math.round((proxy.downloadedBytes / proxy.totalBytes) * 100)));
+                      }
+                      this.notify();
+                    });
+                  } catch (_) {}
+                }
+
+                await Filesystem.downloadFile({
+                  url: candidateUrl,
+                  path: filePath,
+                  directory: Directory.Data,
+                  progress: true,
+                  headers: {
+                    Accept: 'application/pdf,application/octet-stream,*/*',
+                    'Accept-Encoding': 'identity',
+                  },
+                });
+                const stat = await Filesystem.stat({ path: filePath, directory: Directory.Data });
+                if (!stat || Number(stat.size) < 64) {
+                  throw new Error('Downloaded file is empty');
+                }
+                sizeBytes = Number(stat.size);
+                downloaded = true;
+                break;
+              } catch (fsErr) {
+                lastErr = fsErr;
+                try {
+                  await Filesystem.deleteFile({ path: filePath, directory: Directory.Data });
+                } catch (_) {}
+              }
+            }
+          }
+        } finally {
+          try { await progressListener?.remove?.(); } catch (_) {}
+          try { await fsProgressListener?.remove?.(); } catch (_) {}
+        }
+
+        if (!downloaded) {
+          throw lastErr || new Error('Failed to download PDF on device');
+        }
       } else {
-        const blob = await fetchBlobWithRetry(targetUrl);
-        sizeBytes = blob.size;
+        let lastErr = null;
+        let stored = false;
+
+        for (const candidateUrl of candidates) {
+          if (webAbortController.signal.aborted) {
+            throw new Error('Download cancelled');
+          }
+          try {
+            const res = await fetch(candidateUrl, { signal: webAbortController.signal });
+            if (!res.ok) {
+              try { await res.body?.cancel?.(); } catch (_) {}
+              throw new Error(`HTTP ${res.status}`);
+            }
+
+            const streamResult = await streamResponseToWebPdf(strId, fileName, res, (received, total) => {
+              proxy.downloadedBytes = received;
+              proxy.totalBytes = total || 0;
+              proxy.percent = total > 0
+                ? Math.min(99, Math.max(5, Math.round((received / total) * 100)))
+                : Math.min(95, proxy.percent + 1);
+              this.notify();
+            });
+            sizeBytes = streamResult.sizeBytes;
+            stored = true;
+            break;
+          } catch (err) {
+            if (webAbortController.signal.aborted) throw err;
+            lastErr = err;
+          }
+        }
+
+        if (!stored) {
+          throw lastErr || new Error('Failed to download PDF');
+        }
       }
 
+      this.revokeLocalPdfObjectUrl(strId);
       proxy.percent = 100;
+      proxy.downloadedBytes = sizeBytes;
+      proxy.totalBytes = sizeBytes;
       proxy.status = 'completed';
       this.activeDownloads.delete(strId);
 
@@ -901,7 +1118,8 @@ class DownloadManagerService {
         subjectName: subject,
         folderPath: folder,
         path: filePath,
-        url: item.url,
+        url: sourceUrl,
+        resolvedSourceUrl: sourceUrl,
         sizeBytes: sizeBytes,
         formattedSize: formatBytes(sizeBytes),
         downloadedAt: new Date().toISOString()
@@ -948,92 +1166,182 @@ class DownloadManagerService {
   async openPdf(item) {
     if (Capacitor.isNativePlatform()) {
       try {
-        const DownloadService = registerPlugin('DownloadService');
         await DownloadService.openPdf({ path: item.path || `downloads/${item.id}/document_${item.id}.pdf` });
         return true;
       } catch (e) {
         console.warn('[DownloadManager] openPdf native intent failed, falling back to URL:', e);
       }
     }
-    if (item.url) {
-      window.open(item.url, '_blank');
+    const sourceUrl = await this.resolveCanonicalPdfUrl(item).catch(() => item?.url || '');
+    if (sourceUrl) {
+      window.open(sourceUrl, '_blank', 'noopener,noreferrer');
     }
     return false;
   }
 
   async getPdfLocalUrl(item) {
     if (!item) return '';
+    const strId = String(item.id);
+    const fileName = `document_${strId}.pdf`;
+    const relPath = item.path || `downloads/${strId}/${fileName}`;
+
     if (Capacitor.isNativePlatform()) {
       try {
-        const strId = String(item.id);
-        const relPath = item.path || `downloads/${strId}/document_${strId}.pdf`;
-
-        // Read the file as base64 — avoids the _capacitor_file_ URL scheme which
-        // the Capacitor WebView's localhost server cannot serve from internal storage
-        const result = await Filesystem.readFile({
+        const stat = await Filesystem.stat({
           path: relPath,
-          directory: Directory.Data
+          directory: Directory.Data,
         });
+        if (!stat || Number(stat.size) < 64) {
+          return '';
+        }
 
-        if (result && result.data) {
-          // Create an in-memory blob URL accessible to the WebView's PDF.js iframe
-          const byteChars = atob(result.data);
-          const byteNums = new Array(byteChars.length);
-          for (let i = 0; i < byteChars.length; i++) {
-            byteNums[i] = byteChars.charCodeAt(i);
+        const { uri } = await Filesystem.getUri({
+          path: relPath,
+          directory: Directory.Data,
+        });
+        if (uri) {
+          const converted = Capacitor.convertFileSrc(uri);
+          if (converted) return converted;
+        }
+
+        // Only decode base64 for small (< 15 MB) files if convertFileSrc is unavailable
+        if (Number(stat.size) <= 15 * 1024 * 1024) {
+          const result = await Filesystem.readFile({
+            path: relPath,
+            directory: Directory.Data,
+          });
+          if (result && result.data) {
+            const bytes = base64ToUint8Array(result.data);
+            const blob = new Blob([bytes], { type: 'application/pdf' });
+            this.revokeLocalPdfObjectUrl(strId);
+            const objUrl = URL.createObjectURL(blob);
+            this.localPdfObjectUrls.set(strId, objUrl);
+            return objUrl;
           }
-          const byteArr = new Uint8Array(byteNums);
-          const blob = new Blob([byteArr], { type: 'application/pdf' });
-          return URL.createObjectURL(blob);
         }
       } catch (e) {
-        console.warn('[DownloadManager] Failed to read local PDF as blob, falling back to remote:', e);
+        console.warn('[DownloadManager] Native local PDF lookup missed:', e?.message || e);
       }
+      return '';
     }
-    return item.url || '';
+
+    try {
+      const localBlob = await readWebDownloadBlob(strId, fileName, 'application/pdf');
+      if (localBlob && localBlob.size >= 64) {
+        if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+          return `/sw-pdf/${encodeURIComponent(strId)}/${encodeURIComponent(fileName)}`;
+        }
+        const existingObjUrl = this.localPdfObjectUrls.get(strId);
+        if (existingObjUrl) return existingObjUrl;
+        const objUrl = URL.createObjectURL(localBlob);
+        this.localPdfObjectUrls.set(strId, objUrl);
+        return objUrl;
+      }
+    } catch (e) {
+      console.warn('[DownloadManager] Web local PDF lookup error:', e?.message || e);
+    }
+
+    return '';
+  }
+
+  _triggerAnchorDownload(href, fileName) {
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = fileName;
+    a.rel = 'noopener noreferrer';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
   }
 
   async saveToDevice(item) {
     const strId = String(item.id);
     const fileName = getDescriptivePdfFileName(item);
+    const localFileName = `document_${strId}.pdf`;
+    const relPath = item.path || `downloads/${strId}/${localFileName}`;
 
     if (Capacitor.isNativePlatform()) {
-      let relPath = item.path || `downloads/${strId}/document_${strId}.pdf`;
-      const isLocallySaved = this.isDownloaded(strId);
-      if (!isLocallySaved) {
+      let existsOnDisk = false;
+      try {
+        const stat = await Filesystem.stat({ path: relPath, directory: Directory.Data });
+        existsOnDisk = Boolean(stat && Number(stat.size) >= 64);
+      } catch (_) {}
+
+      if (!existsOnDisk) {
         await this.downloadPdf(item);
-        relPath = `downloads/${strId}/document_${strId}.pdf`;
       }
       return await DownloadService.saveToDeviceDownloads({
         path: relPath,
-        fileName: fileName
+        fileName: fileName,
       });
-    } else {
+    }
+
+    // Web Case 1: Serve directly from local offline storage (OPFS/IDB) with zero RAM
+    const existingBlob = await readWebDownloadBlob(strId, localFileName, 'application/pdf').catch(() => null);
+    if (existingBlob && existingBlob.size >= 64) {
+      if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
+        const swDownloadUrl = `/sw-pdf/${encodeURIComponent(strId)}/${encodeURIComponent(localFileName)}?download=1&filename=${encodeURIComponent(fileName)}`;
+        this._triggerAnchorDownload(swDownloadUrl, fileName);
+        return { success: true, mode: 'sw-local' };
+      }
+      const objUrl = URL.createObjectURL(existingBlob);
+      this._triggerAnchorDownload(objUrl, fileName);
+      setTimeout(() => {
+        try { URL.revokeObjectURL(objUrl); } catch (_) {}
+      }, 60000);
+      return { success: true, mode: 'opfs-local' };
+    }
+
+    // Web Case 2: Resolve canonical PDF URL cleanly (never blob: or unresolved dynamic link)
+    const sourceUrl = await this.resolveCanonicalPdfUrl(item);
+    const workers = getRotatedWorkers();
+
+    // Strategy A: Zero-RAM Cloudflare Worker streaming download (`Content-Disposition: attachment`)
+    for (const gw of workers) {
+      const attachUrl = buildWorkerAttachmentDownloadUrl(sourceUrl, fileName, gw);
+      if (!attachUrl) continue;
       try {
-        const res = await fetch(item.url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const blob = await res.blob();
-        const blobUrl = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = blobUrl;
-        a.download = fileName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
-        return { success: true };
-      } catch (e) {
-        console.warn('[DownloadManager] Web saveToDevice fallback to direct open:', e);
-        const a = document.createElement('a');
-        a.href = item.url;
-        a.download = fileName;
-        a.target = '_blank';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        return { success: true };
+        const headRes = await fetch(attachUrl, { method: 'HEAD' });
+        const disp = (headRes.headers?.get('content-disposition') || '').toLowerCase();
+        const ctype = (headRes.headers?.get('content-type') || '').toLowerCase();
+        if (headRes.ok && disp.includes('attachment') && !ctype.includes('text/html') && !ctype.includes('application/json')) {
+          this._triggerAnchorDownload(attachUrl, fileName);
+          return { success: true, mode: 'worker-attachment' };
+        }
+      } catch (_) {}
+    }
+
+    // Strategy B: Stream candidate directly to OPFS / chunked IDB Blob and download without double heap buffering
+    const candidates = getPdfProxyCandidatesForUrl(sourceUrl, workers);
+    const tempId = `tmp_save_${strId}`;
+    let lastErr = null;
+
+    for (const candidateUrl of candidates) {
+      try {
+        const res = await fetch(candidateUrl);
+        if (!res.ok) {
+          try { await res.body?.cancel?.(); } catch (_) {}
+          throw new Error(`HTTP ${res.status}`);
+        }
+        await streamResponseToWebPdf(tempId, localFileName, res);
+        const streamedBlob = await readWebDownloadBlob(tempId, localFileName, 'application/pdf');
+        if (!streamedBlob || streamedBlob.size < 64) {
+          throw new Error('Streamed PDF was empty');
+        }
+        const objUrl = URL.createObjectURL(streamedBlob);
+        this._triggerAnchorDownload(objUrl, fileName);
+        setTimeout(() => {
+          try { URL.revokeObjectURL(objUrl); } catch (_) {}
+          deleteWebDownloadStorage(tempId).catch(() => {});
+        }, 60000);
+        return { success: true, mode: 'streamed-blob' };
+      } catch (err) {
+        lastErr = err;
+        await deleteWebDownloadStorage(tempId).catch(() => {});
       }
     }
+
+    throw lastErr || new Error('Failed to download PDF to device');
   }
 
   getVideoExportState(itemId) {
@@ -1042,6 +1350,16 @@ class DownloadManagerService {
 
   async _readLocalHlsPlaylist(strId) {
     const candidates = ['index.m3u8', 'sw_index.m3u8'];
+    if (!Capacitor.isNativePlatform()) {
+      for (const name of candidates) {
+        try {
+          const text = await readWebDownloadText(strId, name);
+          if (text && text.trim()) {
+            return text;
+          }
+        } catch (_) {}
+      }
+    }
     for (const name of candidates) {
       try {
         const res = await Filesystem.readFile({
@@ -1066,6 +1384,12 @@ class DownloadManagerService {
         }
       } catch (e) {}
     } else if (!Capacitor.isNativePlatform()) {
+      try {
+        const localBlob = await readWebDownloadBlob(strId, fileName, 'video/mp2t');
+        if (localBlob && localBlob.size > 0) {
+          return new Uint8Array(await localBlob.arrayBuffer());
+        }
+      } catch (_) {}
       try {
         const res = await fetch(`/sw-hls/${strId}/${fileName}`);
         if (res.ok) {
@@ -1337,47 +1661,59 @@ class DownloadManagerService {
   async sharePdf(item) {
     const strId = String(item.id);
     const fileName = getDescriptivePdfFileName(item);
+    const localFileName = `document_${strId}.pdf`;
+    let relPath = item.path || `downloads/${strId}/${localFileName}`;
 
     if (Capacitor.isNativePlatform()) {
-      let relPath = item.path || `downloads/${strId}/document_${strId}.pdf`;
-      const isLocallySaved = this.isDownloaded(strId);
-      if (!isLocallySaved) {
+      let existsOnDisk = false;
+      try {
+        const stat = await Filesystem.stat({ path: relPath, directory: Directory.Data });
+        existsOnDisk = Boolean(stat && Number(stat.size) >= 64);
+      } catch (_) {}
+
+      if (!existsOnDisk) {
         await this.downloadPdf(item);
-        relPath = `downloads/${strId}/document_${strId}.pdf`;
+        relPath = `downloads/${strId}/${localFileName}`;
       }
       return await DownloadService.sharePdf({
         path: relPath,
         title: item.title || 'Study Notes',
         fileName: fileName
       });
-    } else {
-      try {
-        if (navigator.share) {
-          const res = await fetch(item.url);
-          const blob = await res.blob();
-          const file = new File([blob], fileName, { type: 'application/pdf' });
+    }
+
+    const sourceUrl = await this.resolveCanonicalPdfUrl(item).catch(() => item?.url || '');
+    const localBlob = await readWebDownloadBlob(strId, localFileName, 'application/pdf').catch(() => null);
+
+    try {
+      if (navigator.share) {
+        if (localBlob && localBlob.size > 0 && localBlob.size <= 50 * 1024 * 1024) {
+          const file = new File([localBlob], fileName, { type: 'application/pdf' });
           if (navigator.canShare && navigator.canShare({ files: [file] })) {
             await navigator.share({
               title: item.title || 'Study Notes',
               files: [file]
             });
             return true;
-          } else {
-            await navigator.share({
-              title: item.title || 'Study Notes',
-              url: item.url
-            });
-            return true;
           }
         }
-      } catch (e) {
-        console.warn('[DownloadManager] Web share failed:', e);
+
+        if (sourceUrl) {
+          await navigator.share({
+            title: item.title || 'Study Notes',
+            url: sourceUrl
+          });
+          return true;
+        }
       }
-      if (item.url) {
-        window.open(item.url, '_blank');
-      }
-      return false;
+    } catch (e) {
+      console.warn('[DownloadManager] Web share failed:', e);
     }
+
+    if (sourceUrl) {
+      window.open(sourceUrl, '_blank', 'noopener,noreferrer');
+    }
+    return false;
   }
 
   getStorageDetails() {
@@ -1540,7 +1876,9 @@ class DownloadTask {
 
     try {
       const baseDir = `downloads/${this.item.id}`;
-      await Filesystem.mkdir({ path: baseDir, directory: Directory.Data, recursive: true });
+      if (Capacitor.isNativePlatform()) {
+        await Filesystem.mkdir({ path: baseDir, directory: Directory.Data, recursive: true }).catch(() => {});
+      }
 
       const res = await fetch(this.variant.url, { signal: this.abortController.signal });
       if (!res.ok) throw new Error('Variant playlist fetch failed');
@@ -1589,39 +1927,55 @@ class DownloadTask {
 
     const worker = async () => {
       while (queueIdx < pending.length) {
-        if (signal.aborted || this.status === 'paused') return;
+        if (signal.aborted || this.status === 'paused' || this.status === 'cancelled') return;
 
         const myIdx = queueIdx++;
         const seg = pending[myIdx];
+        let downloaded = false;
 
-        try {
-          const res = await fetch(seg.url, { signal });
-          const blob = await res.blob();
-          const buffer = await blob.arrayBuffer();
-          const base64 = this.arrayBufferToBase64(buffer);
-
-          await Filesystem.writeFile({
-            path: `${baseDir}/${seg.localName}`,
-            data: base64,
-            directory: Directory.Data
-          });
-
-          this.completedSegments.add(seg.index);
-          this.downloadedBytes += blob.size;
-
-          const pct = Math.min(99, Math.round((this.completedSegments.size / this.allSegments.length) * 100));
-          this.percent = pct;
-          this.manager.notify();
-        } catch (e) {
-          if (signal.aborted || this.status === 'paused') return;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          if (signal.aborted || this.status === 'paused' || this.status === 'cancelled') return;
           try {
-            await Filesystem.downloadFile({
-              url: seg.url,
-              path: `${baseDir}/${seg.localName}`,
-              directory: Directory.Data
-            });
+            const res = await fetch(seg.url, { signal });
+            if (!res.ok) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            const blob = await res.blob();
+            if (!blob || blob.size === 0) {
+              throw new Error('Empty segment');
+            }
+
+            if (Capacitor.isNativePlatform()) {
+              const buffer = await blob.arrayBuffer();
+              const base64 = this.arrayBufferToBase64(buffer);
+              await Filesystem.writeFile({
+                path: `${baseDir}/${seg.localName}`,
+                data: base64,
+                directory: Directory.Data
+              });
+            } else {
+              // Web: store directly as Blob in OPFS / IDB (zero base64 overhead)
+              await writeWebSegmentBlob(this.item.id, seg.localName, blob);
+            }
+
             this.completedSegments.add(seg.index);
-          } catch (retryErr) {}
+            this.downloadedBytes += blob.size;
+
+            const pct = Math.min(99, Math.round((this.completedSegments.size / this.allSegments.length) * 100));
+            this.percent = pct;
+            this.manager.notify();
+            downloaded = true;
+            break;
+          } catch (e) {
+            if (signal.aborted || this.status === 'paused' || this.status === 'cancelled') return;
+            if (attempt < 3) {
+              await new Promise(r => setTimeout(r, 400 * attempt));
+            }
+          }
+        }
+
+        if (!downloaded) {
+          console.warn(`[DownloadTask] Segment ${seg.index} failed after retries`);
         }
       }
     };
@@ -1635,38 +1989,34 @@ class DownloadTask {
 
     if (this.completedSegments.size >= this.allSegments.length) {
       await this.finishDownload();
+    } else if (!signal.aborted && this.status !== 'paused' && this.status !== 'cancelled') {
+      this.status = 'error';
+      this.stopSpeedTracker();
+      this.manager.notify();
     }
   }
 
   async finishDownload() {
     const baseDir = `downloads/${this.item.id}`;
+    const localPlaylistText = this.modifiedPlaylist.join('\n');
 
-    // 1. Write local index.m3u8 (segment_N.ts filenames — used by native)
-    await Filesystem.writeFile({
-      path: `${baseDir}/index.m3u8`,
-      data: this.modifiedPlaylist.join('\n'),
-      directory: Directory.Data,
-      encoding: 'utf8'
-    });
-
-    // 2. On web: also write a SW-served playlist where each segment URL is
-    //    /sw-hls/{itemId}/segment_N.ts so the Service Worker can intercept and
-    //    serve them from IndexedDB (Capacitor Filesystem web adapter storage).
-    if (!Capacitor.isNativePlatform()) {
+    if (Capacitor.isNativePlatform()) {
+      await Filesystem.writeFile({
+        path: `${baseDir}/index.m3u8`,
+        data: localPlaylistText,
+        directory: Directory.Data,
+        encoding: 'utf8'
+      });
+    } else {
+      await writeWebTextFile(this.item.id, 'index.m3u8', localPlaylistText);
       const swPlaylist = this.modifiedPlaylist.map(line => {
         const trimmed = line.trim();
         if (trimmed && !trimmed.startsWith('#')) {
-          // Replace bare segment filename with SW-served absolute path
           return `/sw-hls/${this.item.id}/${trimmed}`;
         }
         return line;
       });
-      await Filesystem.writeFile({
-        path: `${baseDir}/sw_index.m3u8`,
-        data: swPlaylist.join('\n'),
-        directory: Directory.Data,
-        encoding: 'utf8'
-      });
+      await writeWebTextFile(this.item.id, 'sw_index.m3u8', swPlaylist.join('\n'));
     }
 
     this.percent = 100;
