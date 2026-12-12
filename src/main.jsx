@@ -11,6 +11,15 @@ CapacitorUpdater.notifyAppReady().catch(e => console.warn('[OTA] notifyAppReady:
 // Register Service Worker for PWA offline support + HLS segment serving
 // Only register on the web (not inside native Capacitor WebView)
 if ('serviceWorker' in navigator && !window.Capacitor?.isNativePlatform?.()) {
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloadingForSwUpdate = false;
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloadingForSwUpdate) return;
+    reloadingForSwUpdate = true;
+    window.location.reload();
+  });
+
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js', { scope: '/' })
       .then((reg) => {

@@ -285,6 +285,11 @@ const VideoPlayer = ({ item, onClose, user }) => {
       item.directPdfUrl,
       item.rawFileUrl,
       item.raw_file_url,
+      item.file_url,
+      item.download_url,
+      item.pdf_url,
+      item.document_url,
+      item.raw_url,
       item.url,
     ];
     for (const candidate of candidates) {
@@ -310,15 +315,18 @@ const VideoPlayer = ({ item, onClose, user }) => {
     )
   );
 
+  const isExternalCatalogPdf = item.source === 'ncert' || item.source === 'pyq' || item.source === 'rsa';
+
   const isNtPdfNeedingResolution = Boolean(
     item.type === 'pdf' &&
-    !initialDirectPdfUrl && (
+    !initialDirectPdfUrl &&
+    !isPwPdf &&
+    !isExternalCatalogPdf && (
       item.isDynamicNt ||
       item.needsResolve ||
-      !item.url ||
       (item.url || '').includes('/dl/r/') ||
       (item.url || '').includes('course.nexttoppers.com') ||
-      ((item.courseId || item.course_id) && !isPwPdf && !item.provider?.includes('Physics Wallah'))
+      ((item.courseId || item.course_id) && !item.provider?.includes('Physics Wallah'))
     )
   );
 
@@ -551,8 +559,19 @@ const VideoPlayer = ({ item, onClose, user }) => {
           if (!canonicalSource || !isDirectPdfSourceUrl(canonicalSource)) {
             throw new Error('Unable to resolve document stream from Physics Wallah gateway.');
           }
-        } else if (isNtPdfNeedingResolution || item.courseId || item.course_id || item.contentId || (item.url || '').includes('/dl/r/')) {
-          const ntUrl = await ntApiService.resolvePdfUrl(item);
+        } else if (isNtPdfNeedingResolution) {
+          const fallbackCourseId =
+            item.courseId ||
+            item.course_id ||
+            (typeof window !== 'undefined'
+              ? new URLSearchParams(window.location.search).get('batch') || localStorage.getItem('last_selected_batch_id')
+              : '') ||
+            '';
+          const contentId = item.contentId || item.id;
+          if (!contentId || !fallbackCourseId || String(fallbackCourseId).startsWith('pw_')) {
+            throw new Error('Document link needs to be opened from its course folder.');
+          }
+          const ntUrl = await ntApiService.resolvePdfUrl(item, fallbackCourseId);
           canonicalSource = unwrapProxiedPdfUrl(ntUrl);
           if (!canonicalSource || !isDirectPdfSourceUrl(canonicalSource)) {
             throw new Error('Unable to resolve direct PDF document from NextToppers edge pipeline.');

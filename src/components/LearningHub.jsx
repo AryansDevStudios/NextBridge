@@ -1075,8 +1075,12 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
         data = await res.json();
       }
       if (data && data.subjects) {
-        localStorage.setItem(cacheKey, JSON.stringify(data));
-        setCourseData(data);
+        const normalizedData = {
+          ...data,
+          course_id: data.course_id || targetBatchId,
+        };
+        localStorage.setItem(cacheKey, JSON.stringify(normalizedData));
+        setCourseData(normalizedData);
       }
     } catch (err) {
       console.error("Failed to fetch latest course data:", err);
@@ -1265,6 +1269,14 @@ const LearningHub = ({ user, runtimeVersion, onOpenAdmin }) => {
         path: item.path,
         source: item.source,
         courseId: item.courseId || item.course_id,
+        course_id: item.course_id || item.courseId,
+        contentId: item.contentId,
+        batchId: item.batchId,
+        subjectId: item.subjectId,
+        scheduleId: item.scheduleId,
+        attachmentId: item.attachmentId,
+        isDynamicPw: Boolean(item.isDynamicPw),
+        isDynamicNt: Boolean(item.isDynamicNt),
         subject_name: item.subject_name || item.subjectName,
         book_title: item.book_title,
         chapter_title: item.chapter_title,
